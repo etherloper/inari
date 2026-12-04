@@ -112,3 +112,15 @@ mpv core ──(update callback)──▶ video thread ──▶ BGRA frame ─�
 
 `assets/icon/` holds the icon's SVG source and pre-rendered PNGs and Windows
 `.ico`. `build.rs` embeds the `.ico` into the executable.
+
+## Releasing
+
+```powershell
+./scripts/release.ps1
+```
+
+This builds in release mode and writes `dist/inari-<version>-windows-x64.zip`
+containing `inari.exe`, `libmpv-2.dll` and this README, and prints its
+SHA-256. The version comes from `Cargo.toml`, and libmpv must be in
+`vendor/mpv/`. Attach the zip to a GitHub release tagged `v<version>`; the
+About tab's update check compares that tag with the running version.

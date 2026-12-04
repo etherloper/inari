@@ -2,9 +2,9 @@
 name = "inari"
 version = "0.1.0"
 edition = "2024"
-# Set to the GitHub repo once it's published; the About tab's update check
-# reads releases from it.
-# repository = "https://github.com/OWNER/inari"
+description = "The modern video player"
+# The About tab's update check reads releases from this repository.
+repository = "https://github.com/etherloper/inari"
 
 [dependencies]
 anyhow = "1.0.105"

@@ -1,3 +1,4 @@
 /target
 # Platform libmpv builds are large binaries; see README for where to get them.
 /vendor/mpv/
+/dist
