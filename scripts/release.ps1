@@ -30,7 +30,11 @@ try {
     }
 
     if (-not $SkipBuild) {
+        # cargo reports progress on stderr, which Windows PowerShell turns into
+        # errors under 'Stop' when output is redirected; judge by exit code.
+        $ErrorActionPreference = 'Continue'
         cargo build --release
+        $ErrorActionPreference = 'Stop'
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)." }
     }
     $exe = 'target/release/inari.exe'
