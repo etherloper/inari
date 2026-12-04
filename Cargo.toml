@@ -3,6 +3,7 @@ name = "inari"
 version = "0.1.0"
 edition = "2024"
 description = "The modern video player"
+license = "GPL-3.0-or-later"
 # The About tab's update check reads releases from this repository.
 repository = "https://github.com/etherloper/inari"
 

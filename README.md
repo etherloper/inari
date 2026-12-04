@@ -124,3 +124,10 @@ containing `inari.exe`, `libmpv-2.dll` and this README, and prints its
 SHA-256. The version comes from `Cargo.toml`, and libmpv must be in
 `vendor/mpv/`. Attach the zip to a GitHub release tagged `v<version>`; the
 About tab's update check compares that tag with the running version.
+
+## License
+
+Inari is free software, licensed under the
+[GNU General Public License v3.0](LICENSE) or (at your option) any later
+version. Release builds bundle libmpv, which is itself GPL-licensed when built
+with its default options.
