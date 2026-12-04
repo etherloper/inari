@@ -74,3 +74,30 @@ pub const FONT: &str = if cfg!(target_os = "windows") {
 pub fn sidebar() -> Rgba {
     rgba(0x161618f5)
 }
+
+/// Frosted glass for the bar dock's round buttons: a dark tint that mutes
+/// the picture, a milky wash on top and a bright rim.
+pub fn glass() -> Rgba {
+    rgba(0x14141c73)
+}
+
+pub fn glass_wash() -> Rgba {
+    rgba(0xe6e6f024)
+}
+
+pub fn glass_wash_hover() -> Rgba {
+    rgba(0xe6e6f040)
+}
+
+pub fn glass_rim() -> Rgba {
+    rgba(0xffffff40)
+}
+
+pub fn glass_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: gpui::hsla(0., 0., 0., 0.30),
+        offset: gpui::point(gpui::px(0.), gpui::px(6.)),
+        blur_radius: gpui::px(20.),
+        spread_radius: gpui::px(0.),
+    }]
+}

@@ -215,6 +215,21 @@ impl Mpv {
         (err >= 0).then_some(value)
     }
 
+    pub fn get_property_double(&self, name: &str) -> Option<f64> {
+        let c_name = cstring(name).ok()?;
+        let mut value: f64 = 0.0;
+        // SAFETY: data points to a f64, matching FORMAT_DOUBLE.
+        let err = unsafe {
+            (self.api.get_property)(
+                self.raw(),
+                c_name.as_ptr(),
+                ffi::FORMAT_DOUBLE,
+                (&raw mut value).cast::<c_void>(),
+            )
+        };
+        (err >= 0).then_some(value)
+    }
+
     pub fn get_property_flag(&self, name: &str) -> Option<bool> {
         let c_name = cstring(name).ok()?;
         let mut value: c_int = 0;

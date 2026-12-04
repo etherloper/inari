@@ -53,6 +53,14 @@ pub struct Track {
     pub external: bool,
 }
 
+/// A chapter mark: where it starts and, if the file names it, its title.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chapter {
+    pub title: Option<String>,
+    /// Start time in seconds.
+    pub time: f64,
+}
+
 impl Track {
     /// Human-readable name, e.g. "English · Commentary".
     pub fn label(&self) -> String {
@@ -180,6 +188,8 @@ pub struct PlayerState {
     pub flipped: bool,
     pub video_size: Option<(u32, u32)>,
     pub tracks: Vec<Track>,
+    /// In order of start time.
+    pub chapters: Vec<Chapter>,
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_pos: Option<usize>,
 }
@@ -204,6 +214,7 @@ impl Default for PlayerState {
             flipped: false,
             video_size: None,
             tracks: Vec::new(),
+            chapters: Vec::new(),
             playlist: Vec::new(),
             playlist_pos: None,
         }
@@ -217,6 +228,11 @@ impl PlayerState {
 
     pub fn has_video(&self) -> bool {
         self.video_size.is_some()
+    }
+
+    /// The chapter playing at `time` seconds, if the file has chapters.
+    pub fn chapter_at(&self, time: f64) -> Option<&Chapter> {
+        chapter_index(&self.chapters, time).and_then(|i| self.chapters.get(i))
     }
 
     pub fn progress(&self) -> f32 {
@@ -249,6 +265,7 @@ enum Prop {
     Path,
     IdleActive,
     TrackList,
+    ChapterList,
     Playlist,
     PlaylistPos,
     Width,
@@ -270,6 +287,7 @@ const OBSERVED: &[(Prop, &str, Format)] = &[
     (Prop::Path, "path", Format::String),
     (Prop::IdleActive, "idle-active", Format::Flag),
     (Prop::TrackList, "track-list", Format::None),
+    (Prop::ChapterList, "chapter-list", Format::None),
     (Prop::Playlist, "playlist", Format::None),
     (Prop::PlaylistPos, "playlist-pos", Format::Int),
     (Prop::Width, "dwidth", Format::Int),
@@ -422,6 +440,10 @@ impl Player {
                 self.apply_rotation();
                 return None;
             }
+            Prop::ChapterList => {
+                self.state.chapters = self.read_chapters();
+                return None;
+            }
             Prop::Playlist => {
                 self.state.playlist = self.read_playlist();
                 return None;
@@ -474,7 +496,7 @@ impl Player {
                     _ => None,
                 };
             }
-            Prop::TrackList | Prop::Playlist | Prop::Width | Prop::Height => {}
+            Prop::TrackList | Prop::ChapterList | Prop::Playlist | Prop::Width | Prop::Height => {}
         }
         None
     }
@@ -524,6 +546,23 @@ impl Player {
         if let Some(filter) = rotation_filter(rotation) {
             self.run(&["vf", "pre", &format!("@inari-rotate:lavfi=[{filter}]")]);
         }
+    }
+
+    fn read_chapters(&self) -> Vec<Chapter> {
+        let count = self.mpv.get_property_int("chapter-list/count").unwrap_or(0);
+        let mut chapters: Vec<Chapter> = (0..count)
+            .filter_map(|i| {
+                Some(Chapter {
+                    title: self
+                        .mpv
+                        .get_property_string(&format!("chapter-list/{i}/title"))
+                        .filter(|t| !t.trim().is_empty()),
+                    time: self.mpv.get_property_double(&format!("chapter-list/{i}/time"))?,
+                })
+            })
+            .collect();
+        chapters.sort_by(|a, b| a.time.total_cmp(&b.time));
+        chapters
     }
 
     fn read_playlist(&self) -> Vec<PlaylistEntry> {
@@ -590,6 +629,17 @@ impl Player {
 
     pub fn seek_relative(&self, seconds: f64) {
         self.run(&["seek", &seconds.to_string(), "relative"]);
+    }
+
+    /// Moves by `seconds` (negative is back), landing on the exact frame
+    /// rather than the nearest keyframe, so small steps don't get stuck.
+    pub fn seek_relative_exact(&self, seconds: f64) {
+        self.run(&["seek", &seconds.to_string(), "relative+exact"]);
+    }
+
+    /// Jumps to `seconds` from the start, landing on the exact frame.
+    pub fn seek_to(&self, seconds: f64) {
+        self.run(&["seek", &seconds.max(0.0).to_string(), "absolute+exact"]);
     }
 
     /// Seeks to a fraction of the duration. `exact` is slower but lands on
@@ -775,6 +825,33 @@ impl Player {
 }
 
 /// Formats seconds as `m:ss` or `h:mm:ss`.
+/// Index of the chapter playing at `time`: the last one starting at or before it.
+pub fn chapter_index(chapters: &[Chapter], time: f64) -> Option<usize> {
+    // A little slack so a seek to a chapter's start counts as inside it.
+    chapters.iter().rposition(|c| c.time <= time + 0.05)
+}
+
+/// The seek bar's segments as (start, end) fractions of `duration`, split at
+/// each chapter start. One segment covering everything when there are no
+/// chapters (or none inside the file).
+pub fn chapter_segments(chapters: &[Chapter], duration: f64) -> Vec<(f32, f32)> {
+    let mut cuts = vec![0.0_f32];
+    if duration > 0.0 {
+        for chapter in chapters {
+            let fraction = (chapter.time / duration) as f32;
+            // Skip marks at the very ends or on top of the previous one.
+            if fraction > 0.002
+                && fraction < 0.998
+                && cuts.last().is_some_and(|l| fraction - l > 0.002)
+            {
+                cuts.push(fraction);
+            }
+        }
+    }
+    cuts.push(1.0);
+    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
 pub fn format_time(seconds: f64) -> String {
     let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
@@ -887,5 +964,36 @@ mod tests {
         state.position = Some(30.0);
         state.duration = Some(120.0);
         assert!((state.progress() - 0.25).abs() < 1e-6);
+    }
+
+    fn chapters(times: &[f64]) -> Vec<Chapter> {
+        times.iter().map(|&time| Chapter { title: None, time }).collect()
+    }
+
+    #[test]
+    fn finds_the_current_chapter() {
+        let list = chapters(&[0.0, 60.0, 150.0]);
+        assert_eq!(chapter_index(&list, 0.0), Some(0));
+        assert_eq!(chapter_index(&list, 59.0), Some(0));
+        assert_eq!(chapter_index(&list, 60.0), Some(1));
+        assert_eq!(chapter_index(&list, 59.98), Some(1));
+        assert_eq!(chapter_index(&list, 400.0), Some(2));
+        assert_eq!(chapter_index(&chapters(&[10.0]), 5.0), None);
+        assert_eq!(chapter_index(&[], 5.0), None);
+    }
+
+    #[test]
+    fn splits_the_seek_bar_at_chapters() {
+        assert_eq!(chapter_segments(&[], 100.0), vec![(0.0, 1.0)]);
+        assert_eq!(
+            chapter_segments(&chapters(&[0.0, 25.0, 50.0]), 100.0),
+            vec![(0.0, 0.25), (0.25, 0.5), (0.5, 1.0)]
+        );
+        // Marks past the end and duplicates are ignored.
+        assert_eq!(
+            chapter_segments(&chapters(&[50.0, 50.0, 120.0]), 100.0),
+            vec![(0.0, 0.5), (0.5, 1.0)]
+        );
+        assert_eq!(chapter_segments(&chapters(&[50.0]), 0.0), vec![(0.0, 1.0)]);
     }
 }

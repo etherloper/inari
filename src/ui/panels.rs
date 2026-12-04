@@ -11,8 +11,10 @@ use super::view::{CONTROLS_MAX_WIDTH, PLAYLIST_WIDTH, icon, icon_button};
 use super::{Drag, Panel, PlayerView, SettingsPage, format_delay, format_speed, theme};
 use crate::assets::Icon;
 use crate::player::{
-    PlayerState, SPEED_SLIDER_MAX, SPEED_SLIDER_MIN, SPEED_STEPS, Track, TrackKind,
+    PlayerState, SPEED_SLIDER_MAX, SPEED_SLIDER_MIN, SPEED_STEPS, Track, TrackKind, chapter_index,
+    format_time,
 };
+use crate::settings::DockStyle;
 
 const SETTINGS_WIDTH: f32 = 320.0;
 /// Track lists scroll past this height: five and a half 40px rows, so the cut-off
@@ -396,6 +398,17 @@ impl PlayerView {
                 speed_label(state.speed),
                 Self::go_to(SettingsPage::Speed, cx),
             ))
+            .when(!state.chapters.is_empty(), |el| {
+                let position = state.position.unwrap_or(0.0);
+                let current = state.chapter_at(position).and_then(|c| c.title.clone());
+                el.child(menu_row(
+                    "menu-chapters",
+                    Icon::Chapters,
+                    "Chapters",
+                    current.unwrap_or_default(),
+                    Self::go_to(SettingsPage::Chapters, cx),
+                ))
+            })
             .child(divider())
             .child(toggle_row(
                 "loop",
@@ -568,6 +581,41 @@ impl PlayerView {
             .into_any_element()
     }
 
+    /// The chapters with their start times. Picking one jumps to it and
+    /// closes the menu.
+    fn chapters_page(&self, state: &PlayerState, cx: &mut Context<Self>) -> AnyElement {
+        let current = chapter_index(&state.chapters, state.position.unwrap_or(0.0));
+        let rows = state
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(i, chapter)| {
+                let time = chapter.time;
+                option_row(
+                    ElementId::named_usize("chapter", i),
+                    chapter.title.clone().unwrap_or_else(|| format!("Chapter {}", i + 1)),
+                    format_time(time),
+                    current == Some(i),
+                    Self::listener(cx, move |this, _, cx| {
+                        this.with_player(cx, |p| {
+                            p.seek_to(time);
+                            None
+                        });
+                        this.panel = Panel::None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .child(self.page_header("Chapters", SettingsPage::Main, None, cx))
+            .child(scroll_list("chapters", rows))
+            .into_any_element()
+    }
+
     /// The speed in large type, a slider between round −/+ buttons, then presets.
     fn speed_page(&self, state: &PlayerState, cx: &mut Context<Self>) -> AnyElement {
         let speed = state.speed;
@@ -704,16 +752,24 @@ impl PlayerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Align the panel's right edge with the control bar's.
         let viewport = window.viewport_size();
-        let width = viewport.width / px(1.);
-        let inset = self.left_inset();
-        let area = width - inset;
-        let card = CONTROLS_MAX_WIDTH.min(area - 32.0);
-        let right = (width - (inset + (area + card) / 2.0)).max(16.0);
-        // Room above the control bar, so long track lists scroll instead of
-        // running off the top of the window.
-        let max_height = (viewport.height / px(1.) - 124.0 - 16.0).max(160.0);
+        let style = Self::dock_style(cx);
+        let (right, bottom) = match style {
+            // Above the bar's settings button, in line with the dock's edge.
+            DockStyle::Bar => (super::dock::BAR_EDGE, super::dock::dock_height(style) + 4.0),
+            // Aligned with the floating panel's right edge.
+            DockStyle::Floating => {
+                let width = viewport.width / px(1.);
+                let inset = self.left_inset();
+                let area = width - inset;
+                let card = CONTROLS_MAX_WIDTH.min(area - 32.0);
+                ((width - (inset + (area + card) / 2.0)).max(16.0), 124.0)
+            }
+        };
+        // Room above the dock, so long track lists scroll instead of running
+        // off the top of the window.
+        let max_height =
+            (viewport.height / px(1.) - bottom - Self::title_bar_height(window) - 16.0).max(160.0);
 
         let page = match self.settings_page {
             SettingsPage::Main => self.main_page(state, cx),
@@ -721,6 +777,7 @@ impl PlayerView {
             SettingsPage::Subtitles => self.subtitles_page(state, cx),
             SettingsPage::SubtitleOptions => self.subtitle_options_page(state, cx),
             SettingsPage::Speed => self.speed_page(state, cx),
+            SettingsPage::Chapters => self.chapters_page(state, cx),
         };
 
         div()
@@ -728,7 +785,7 @@ impl PlayerView {
             .occlude()
             .absolute()
             .right(px(right))
-            .bottom(px(124.))
+            .bottom(px(bottom))
             .w(px(SETTINGS_WIDTH))
             .max_h(px(max_height))
             .overflow_y_scroll()
@@ -744,6 +801,7 @@ impl PlayerView {
     pub(super) fn playlist_panel(
         &self,
         state: &PlayerState,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let entries = state.playlist.iter().enumerate().map(|(i, entry)| {
@@ -811,6 +869,8 @@ impl PlayerView {
             .bottom_0()
             .left_0()
             .w(px(PLAYLIST_WIDTH))
+            // Under the title bar, which runs across the top of the window.
+            .pt(px(Self::title_bar_height(window)))
             .bg(theme::sidebar())
             .border_r_1()
             .border_color(theme::panel_border())

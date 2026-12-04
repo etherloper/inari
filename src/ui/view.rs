@@ -5,18 +5,16 @@ use gpui::{
     ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div,
-    ease_out_quint, img, prelude::FluentBuilder, px, relative, svg,
+    ease_out_quint, img, prelude::FluentBuilder, px, svg,
 };
 
-use super::{Drag, Panel, PlayerView, theme};
+use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
 use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, format_time, sub_margin_for_overlay};
-use crate::settings::ScrollAction;
+use crate::settings::{DockStyle, ScrollAction};
 
 pub(super) const CONTROLS_MAX_WIDTH: f32 = 760.0;
 pub(super) const PLAYLIST_WIDTH: f32 = 320.0;
-/// Bottom margin plus control-bar height plus a little breathing room.
-const CONTROLS_COVERED_HEIGHT: f32 = 16.0 + 92.0 + 8.0;
 
 pub(super) fn icon(icon: Icon, size: f32) -> impl IntoElement {
     svg().path(icon.path()).size(px(size)).flex_none().text_color(theme::text())
@@ -267,144 +265,20 @@ impl PlayerView {
         )
     }
 
-    fn seek_bar(&self, state: &PlayerState, cx: &mut Context<Self>) -> impl IntoElement {
-        let progress = self.seek_preview.unwrap_or_else(|| state.progress());
-        let bounds = self.seek_bounds.clone();
-        let duration = state.duration.unwrap_or(0.0);
-        let seekable = duration > 0.0;
-        div()
-            .id("seek")
-            .relative()
-            .flex_1()
-            .h(px(20.))
-            .flex()
-            .items_center()
-            .when(seekable, |el| el.cursor_pointer())
-            .child(canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {}).absolute().size_full())
-            .child(
-                div().relative().w_full().h(px(4.)).rounded_full().bg(theme::track()).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .w(relative(progress))
-                        .rounded_full()
-                        .bg(theme::active()),
-                ),
-            )
-            .when(seekable, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(relative(progress))
-                        .ml(px(-6.))
-                        .size(px(12.))
-                        .rounded_full()
-                        .bg(gpui::white())
-                        .shadow_sm(),
-                )
-            })
-            .when_some(self.seek_hover.filter(|_| seekable), |el, fraction| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(px(24.))
-                        .left(relative(fraction))
-                        .ml(px(-32.))
-                        .w(px(64.))
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .bg(theme::panel())
-                                .text_xs()
-                                .child(format_time(f64::from(fraction) * duration)),
-                        ),
-                )
-            })
-            .when(seekable, |el| {
-                el.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        this.start_drag(Drag::Seek, e.position, cx)
-                    }),
-                )
-                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                    this.seek_hover = Some(Self::fraction_in(&this.seek_bounds, e.position));
-                    cx.notify();
-                }))
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if !hovered {
-                        this.seek_hover = None;
-                        cx.notify();
-                    }
-                }))
-            })
-    }
-
-    fn volume_control(&self, state: &PlayerState, cx: &mut Context<Self>) -> impl IntoElement {
-        let level = if state.muted { 0.0 } else { (state.volume / 100.0).clamp(0.0, 1.0) as f32 };
-        let glyph = if state.muted || state.volume <= 0.0 {
-            Icon::VolumeMute
-        } else if state.volume < 50.0 {
-            Icon::VolumeLow
-        } else {
-            Icon::Volume
-        };
-        let bounds = self.volume_bounds.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(icon_button("mute", glyph, 18.).on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_mute(&super::ToggleMute, window, cx);
-            })))
-            .child(
-                div()
-                    .id("volume")
-                    .relative()
-                    .w(px(84.))
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(
-                        canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {})
-                            .absolute()
-                            .size_full(),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(theme::track())
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .h_full()
-                                    .w(relative(level))
-                                    .rounded_full()
-                                    .bg(theme::text()),
-                            ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                            this.start_drag(Drag::Volume, e.position, cx);
-                        }),
-                    ),
-            )
-    }
-
     fn controls(&self, state: &PlayerState, window: &Window, cx: &mut Context<Self>) -> Div {
+        match Self::dock_style(cx) {
+            DockStyle::Bar => self.bar_controls(state, window, cx),
+            DockStyle::Floating => self.floating_controls(state, window, cx),
+        }
+    }
+
+    /// The IINA-style dock: a rounded panel floating above the video.
+    fn floating_controls(
+        &self,
+        state: &PlayerState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let fullscreen = window.is_fullscreen();
         let has_playlist = state.playlist.len() > 1;
         let position = state.position.unwrap_or(0.0);
@@ -497,7 +371,12 @@ impl PlayerView {
                         div()
                             .flex()
                             .items_center()
-                            .child(div().flex_1().flex().child(self.volume_control(state, cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .child(super::dock::floating_volume(self, state, cx)),
+                            )
                             .child(transport)
                             .child(div().flex_1().flex().justify_end().child(extras)),
                     )
@@ -509,7 +388,7 @@ impl PlayerView {
                             .px_1()
                             .text_xs()
                             .child(div().min_w(px(44.)).child(format_time(shown_position)))
-                            .child(self.seek_bar(state, cx))
+                            .child(self.seek_bar(state, DockStyle::Floating, cx))
                             .child(
                                 div()
                                     .id("duration")
@@ -544,7 +423,9 @@ impl PlayerView {
     /// While a slider is being dragged, follow the mouse anywhere in the
     /// window (not just over the slider) until the button is released.
     fn drag_tracker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        self.drag?;
+        if self.drag.is_none() && !self.holding() {
+            return None;
+        }
         let entity = cx.entity().downgrade();
         Some(
             canvas(
@@ -559,7 +440,13 @@ impl PlayerView {
                     let on_up = entity.clone();
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
-                            let _ = on_up.update(cx, |this, cx| this.end_drag(cx));
+                            let _ = on_up.update(cx, |this, cx| {
+                                // Wherever the button comes up, even over the controls.
+                                if this.drag.is_some() {
+                                    this.end_drag(cx);
+                                }
+                                this.end_hold(cx);
+                            });
                         }
                     });
                 },
@@ -635,8 +522,10 @@ impl Render for PlayerView {
             self.pointer_inside = inside;
             if !inside {
                 self.hovering_controls = false;
+                self.hovering_volume = false;
             }
         }
+        self.track_volume_reveal();
         let shown = self.controls_shown();
         let state = self.player.as_ref().map(|p| p.state.clone());
         let idle = state.as_ref().is_none_or(|s| s.idle && s.playlist.is_empty());
@@ -650,7 +539,7 @@ impl Render for PlayerView {
                 Some((w, h)) if shown && !idle => sub_margin_for_overlay(
                     (viewport.width / px(1.), viewport.height / px(1.)),
                     w as f32 / h as f32,
-                    CONTROLS_COVERED_HEIGHT,
+                    super::dock::dock_height(Self::dock_style(cx)) + 8.0,
                 ),
                 _ => DEFAULT_SUB_MARGIN,
             };
@@ -674,8 +563,28 @@ impl Render for PlayerView {
                 this.show_controls(cx);
             }))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
+            // Holding the button at either edge of the picture rewinds or
+            // fast-forwards.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    this.start_hold(e.position.x, window, cx);
+                }),
+            )
+            // Right-clicking the picture plays or pauses.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if !this.state().is_none_or(|s| s.idle) {
+                        this.toggle_pause(&super::TogglePause, window, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                if e.click_count() == 2 && !this.state().is_none_or(|s| s.idle) {
+                if e.click_count() == 2
+                    && !this.hold_just_ended()
+                    && !this.state().is_none_or(|s| s.idle)
+                {
                     window.toggle_fullscreen();
                 } else if this.panel != Panel::None {
                     this.panel = Panel::None;
@@ -689,16 +598,33 @@ impl Render for PlayerView {
                 style.border_2().border_color(theme::active())
             });
 
+        // The window buttons come and go with the controls, and stay while
+        // nothing is playing or a menu is open.
+        let sidebar = matches!(self.panel, Panel::Playlist | Panel::Preferences);
+        let title_bar = {
+            let pinned = idle || self.panel != Panel::None;
+            let fade = if pinned {
+                None
+            } else if shown {
+                Some((0.0, 1.0, super::CONTROLS_FADE_IN))
+            } else {
+                Some((1.0, 0.0, super::CONTROLS_FADE_OUT))
+            };
+            self.title_bar(window, pinned || shown || fading_out, fade, !idle && !sidebar, cx)
+        };
+
         let root = Self::register_actions(root, cx);
 
         if let Some(error) = self.startup_error.clone() {
-            return root.child(self.startup_error_view(error));
+            return root.child(self.startup_error_view(error)).children(title_bar);
         }
-        let Some(state) = state else { return root };
+        let Some(state) = state else { return root.children(title_bar) };
 
         root.child(self.video_layer(Some(&state)))
             .when(idle, |el| el.child(self.welcome(cx)))
             .children(self.render_osd())
+            .children(self.render_play_flash())
+            .children(self.render_hold_osd())
             .when((shown || fading_out) && !idle, |el| {
                 let generation = self.controls_generation;
                 let (duration, from, to) = if shown {
@@ -715,8 +641,13 @@ impl Render for PlayerView {
             .when(self.panel == Panel::Tracks && !idle, |el| {
                 el.child(self.settings_panel(&state, window, cx))
             })
-            .when(self.panel == Panel::Playlist, |el| el.child(self.playlist_panel(&state, cx)))
-            .when(self.panel == Panel::Preferences, |el| el.child(self.preferences_pane(cx)))
+            .when(self.panel == Panel::Playlist, |el| {
+                el.child(self.playlist_panel(&state, window, cx))
+            })
+            .when(self.panel == Panel::Preferences, |el| {
+                el.child(self.preferences_pane(window, cx))
+            })
             .children(self.drag_tracker(cx))
+            .children(title_bar)
     }
 }

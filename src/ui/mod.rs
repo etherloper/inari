@@ -1,10 +1,13 @@
 //! The player window: state, mpv event plumbing and user actions. Rendering
 //! lives in `view.rs`.
 
+mod dock;
+mod hold;
 mod osd;
 mod panels;
 mod prefs;
 mod theme;
+mod titlebar;
 mod view;
 
 use std::cell::Cell;
@@ -130,6 +133,7 @@ enum SettingsPage {
     Subtitles,
     SubtitleOptions,
     Speed,
+    Chapters,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,6 +161,16 @@ pub struct PlayerView {
     last_activity: Instant,
     hide_task: Option<Task<()>>,
     hovering_controls: bool,
+    /// Pointer over the bar dock's volume button, which reveals its slider.
+    hovering_volume: bool,
+    /// Whether the bar's volume slider is open, and a counter bumped each
+    /// time that flips, restarting its slide animation.
+    volume_open: bool,
+    volume_generation: u64,
+    /// When `volume_open` last flipped. The slide only plays just after
+    /// that: when the dock comes back after hiding it is rebuilt, and an
+    /// animation keyed only by generation would replay its last slide.
+    volume_changed: Option<Instant>,
     /// Whether the pointer is over the window; the dock hides when it leaves.
     pointer_inside: bool,
     /// The dock's visibility as of the last render, to detect when it changes.
@@ -185,6 +199,15 @@ pub struct PlayerView {
     /// Bumped whenever the OSD starts fading in or out, restarting the animation.
     osd_generation: u64,
     osd_task: Option<Task<()>>,
+    /// The play or pause symbol flashing in the middle after a toggle.
+    play_flash: Option<Icon>,
+    play_flash_generation: u64,
+    play_flash_task: Option<Task<()>>,
+    /// A press at an edge of the picture, rewinding or fast-forwarding
+    /// while held.
+    hold: Option<hold::Hold>,
+    hold_epoch: u64,
+    hold_ended_at: Option<Instant>,
     recent: Vec<PathBuf>,
     scroll_accumulator: f32,
     resize_to_video: bool,
@@ -257,6 +280,10 @@ impl PlayerView {
             last_activity: Instant::now(),
             hide_task: None,
             hovering_controls: false,
+            hovering_volume: false,
+            volume_open: false,
+            volume_generation: 0,
+            volume_changed: None,
             pointer_inside: true,
             controls_was_shown: true,
             controls_generation: 0,
@@ -278,6 +305,12 @@ impl PlayerView {
             osd: None,
             osd_phase: OsdPhase::Entering,
             osd_generation: 0,
+            play_flash: None,
+            play_flash_generation: 0,
+            play_flash_task: None,
+            hold: None,
+            hold_epoch: 0,
+            hold_ended_at: None,
             osd_task: None,
             recent: if settings.remember_recent { storage::load_recent() } else { Vec::new() },
             scroll_accumulator: 0.0,
@@ -436,6 +469,8 @@ impl PlayerView {
                     this.schedule_hide(hide_after - idle_for, cx);
                 } else {
                     this.controls_visible = false;
+                    // The dock goes away under the pointer without a hover-out.
+                    this.hovering_volume = false;
                     cx.notify();
                 }
             });
@@ -556,10 +591,17 @@ impl PlayerView {
     }
 
     fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(player) = self.player.as_ref() else { return };
+        if player.state.idle {
+            return;
+        }
+        // The symbol for what just happened: pause when pausing.
+        let glyph = if player.state.paused { Icon::Play } else { Icon::Pause };
         self.with_player(cx, |p| {
             p.toggle_pause();
             None
         });
+        self.flash_play_state(glyph, cx);
     }
 
     fn seek_by(&mut self, seconds: f64, cx: &mut Context<Self>) {
@@ -711,6 +753,18 @@ impl PlayerView {
         });
     }
 
+    /// Opens the settings menu on one of its pages, or closes it if it's
+    /// already showing that page.
+    fn toggle_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.panel == Panel::Tracks && self.settings_page == page {
+            self.panel = Panel::None;
+        } else {
+            self.panel = Panel::Tracks;
+            self.settings_page = page;
+        }
+        cx.notify();
+    }
+
     fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.panel = if self.panel == panel { Panel::None } else { panel };
         // The settings menu always opens on its main page.
@@ -858,7 +912,12 @@ pub fn open_window(initial_paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<
     let window = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Inari".into()), ..Default::default() }),
+            // Frameless: the video runs to the top edge, under our own title bar.
+            titlebar: Some(TitlebarOptions {
+                title: Some("Inari".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
             window_min_size: Some(size(px(480.), px(270.))),
             app_id: Some("inari".into()),
             ..Default::default()

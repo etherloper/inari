@@ -202,6 +202,51 @@ impl PlayerView {
     }
 }
 
+/// How long the play/pause flash takes to swell and fade.
+const FLASH: Duration = Duration::from_millis(600);
+const FLASH_FROM: f32 = 64.0;
+const FLASH_TO: f32 = 96.0;
+
+impl PlayerView {
+    /// Flashes a play or pause symbol in the middle of the picture, like
+    /// YouTube does, so a click or key press visibly took effect.
+    pub(super) fn flash_play_state(&mut self, glyph: Icon, cx: &mut Context<Self>) {
+        self.play_flash = Some(glyph);
+        self.play_flash_generation += 1;
+        self.play_flash_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH).await;
+            let _ = this.update(cx, |this, cx| {
+                this.play_flash = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn render_play_flash(&self) -> Option<impl IntoElement> {
+        let glyph = self.play_flash?;
+        Some(
+            div().absolute().inset_0().flex().items_center().justify_center().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(gpui::rgba(0x00000080))
+                    .child(svg().path(glyph.path()).size(px(30.)).text_color(theme::text()))
+                    .with_animation(
+                        ElementId::NamedInteger("play-flash".into(), self.play_flash_generation),
+                        Animation::new(FLASH).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            el.size(px(FLASH_FROM + (FLASH_TO - FLASH_FROM) * delta))
+                                .opacity(1.0 - delta)
+                        },
+                    ),
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

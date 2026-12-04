@@ -34,10 +34,13 @@ macro_rules! icons {
 icons! {
     Alert => "alert",
     Camera => "camera",
+    Chapters => "chapters",
     Check => "check",
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
     Close => "close",
+    FastForward => "fast-forward",
+    FastRewind => "fast-rewind",
     Film => "film",
     Flip => "flip",
     Forward => "forward",
@@ -65,6 +68,10 @@ icons! {
     Volume => "volume",
     VolumeLow => "volume-low",
     VolumeMute => "volume-mute",
+    WindowClose => "window-close",
+    WindowMax => "window-max",
+    WindowMin => "window-min",
+    WindowRestore => "window-restore",
 }
 
 pub struct Assets;

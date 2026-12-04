@@ -114,6 +114,37 @@ impl ScrollAction {
     }
 }
 
+/// Which control dock to show over the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockStyle {
+    /// A full-width bar along the bottom edge, like YouTube's player.
+    Bar,
+    /// A rounded panel floating above the video, like IINA's.
+    Floating,
+}
+
+impl DockStyle {
+    pub const ALL: [DockStyle; 2] = [DockStyle::Bar, DockStyle::Floating];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DockStyle::Bar => "Bar",
+            DockStyle::Floating => "Floating",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            DockStyle::Bar => "bar",
+            DockStyle::Floating => "floating",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.key() == key)
+    }
+}
+
 pub const SEEK_STEPS: [u32; 4] = [5, 10, 15, 30];
 pub const HIDE_DELAYS: [u32; 4] = [1, 2, 3, 5];
 
@@ -137,6 +168,7 @@ pub struct Settings {
     /// Seconds the arrow keys (and wheel, when it seeks) jump.
     pub seek_step: u32,
     pub scroll_action: ScrollAction,
+    pub dock_style: DockStyle,
     /// Seconds without mouse movement before the controls hide.
     pub hide_controls_after: u32,
     pub show_remaining_time: bool,
@@ -156,6 +188,7 @@ impl Default for Settings {
             subtitle_size: 100,
             seek_step: 5,
             scroll_action: ScrollAction::Volume,
+            dock_style: DockStyle::Bar,
             hide_controls_after: 2,
             show_remaining_time: false,
         }
@@ -219,6 +252,7 @@ impl Settings {
             ("subtitle_size", self.subtitle_size.to_string()),
             ("seek_step", self.seek_step.to_string()),
             ("scroll_action", self.scroll_action.key().to_owned()),
+            ("dock_style", self.dock_style.key().to_owned()),
             ("hide_controls_after", self.hide_controls_after.to_string()),
             ("show_remaining_time", flag(self.show_remaining_time).to_owned()),
         ]
@@ -265,6 +299,9 @@ impl Settings {
                 "scroll_action" => {
                     s.scroll_action = ScrollAction::from_key(value).unwrap_or(s.scroll_action);
                 }
+                "dock_style" => {
+                    s.dock_style = DockStyle::from_key(value).unwrap_or(s.dock_style);
+                }
                 "hide_controls_after" => {
                     s.hide_controls_after =
                         number.filter(|v| HIDE_DELAYS.contains(v)).unwrap_or(s.hide_controls_after);
@@ -297,6 +334,7 @@ mod tests {
             subtitle_size: 120,
             seek_step: 10,
             scroll_action: ScrollAction::Seek,
+            dock_style: DockStyle::Floating,
             hide_controls_after: 5,
             show_remaining_time: true,
             ..Settings::default()

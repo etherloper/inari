@@ -16,7 +16,7 @@ use super::panels::{Listener, stepper, switch};
 use super::view::{icon, icon_button};
 use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
-use crate::settings::{HIDE_DELAYS, Language, SEEK_STEPS, ScrollAction, Settings};
+use crate::settings::{DockStyle, HIDE_DELAYS, Language, SEEK_STEPS, ScrollAction, Settings};
 use crate::storage;
 use crate::update::{self, UpdateStatus};
 
@@ -107,7 +107,11 @@ impl PlayerView {
         div().flex().gap_1().px_3().pb_3().children(tabs)
     }
 
-    pub(super) fn preferences_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn preferences_pane(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let settings = cx.global::<Settings>().clone();
         let groups = match self.prefs_category {
             Category::General => general(&settings),
@@ -125,6 +129,8 @@ impl PlayerView {
             .bottom_0()
             .right_0()
             .w(px(PANE_WIDTH))
+            // Clear of the window buttons, which sit over its top edge.
+            .pt(px(Self::title_bar_height(window)))
             .bg(theme::sidebar())
             .border_l_1()
             .border_color(theme::panel_border())
@@ -319,6 +325,19 @@ fn controls(settings: &Settings) -> Vec<AnyElement> {
             })
             .collect(),
     );
+    let dock = segmented(
+        "dock-style",
+        DockStyle::ALL
+            .iter()
+            .map(|&style| {
+                (
+                    style.name().to_owned(),
+                    settings.dock_style == style,
+                    set(move |s| s.dock_style = style),
+                )
+            })
+            .collect(),
+    );
     let hide = segmented(
         "hide-after",
         HIDE_DELAYS
@@ -341,6 +360,11 @@ fn controls(settings: &Settings) -> Vec<AnyElement> {
         group(
             "Interface",
             vec![
+                stacked_row(
+                    "Control style",
+                    "A full-width bar along the bottom, or a floating panel.",
+                    dock,
+                ),
                 stacked_row("Hide controls after", "Without mouse movement.", hide),
                 row(
                     "Show remaining time",
