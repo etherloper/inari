@@ -7,14 +7,13 @@ use gpui::{
     div, prelude::FluentBuilder, px, relative,
 };
 
-use super::view::{CONTROLS_MAX_WIDTH, PLAYLIST_WIDTH, icon, icon_button};
+use super::view::{PLAYLIST_WIDTH, icon, icon_button};
 use super::{Drag, Panel, PlayerView, SettingsPage, format_delay, format_speed, theme};
 use crate::assets::Icon;
 use crate::player::{
     PlayerState, SPEED_SLIDER_MAX, SPEED_SLIDER_MIN, SPEED_STEPS, Track, TrackKind, chapter_index,
     format_time,
 };
-use crate::settings::DockStyle;
 
 const SETTINGS_WIDTH: f32 = 320.0;
 /// Track lists scroll past this height: five and a half 40px rows, so the cut-off
@@ -266,12 +265,7 @@ fn speed_label(speed: f64) -> String {
 }
 
 impl PlayerView {
-    /// Horizontal space the controls and settings panel avoid on the left.
-    pub(super) fn left_inset(&self) -> f32 {
-        if self.panel == Panel::Playlist { PLAYLIST_WIDTH } else { 0.0 }
-    }
-
-    /// Horizontal space the controls and notifications avoid on the right.
+    /// Horizontal space the welcome screen avoids on the right.
     pub(super) fn right_inset(&self) -> f32 {
         if self.panel == Panel::Preferences { super::prefs::PANE_WIDTH } else { 0.0 }
     }
@@ -753,19 +747,8 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let style = Self::dock_style(cx);
-        let (right, bottom) = match style {
-            // Above the bar's settings button, in line with the dock's edge.
-            DockStyle::Bar => (super::dock::BAR_EDGE, super::dock::dock_height(style) + 4.0),
-            // Aligned with the floating panel's right edge.
-            DockStyle::Floating => {
-                let width = viewport.width / px(1.);
-                let inset = self.left_inset();
-                let area = width - inset;
-                let card = CONTROLS_MAX_WIDTH.min(area - 32.0);
-                ((width - (inset + (area + card) / 2.0)).max(16.0), 124.0)
-            }
-        };
+        // Above the dock's settings button, in line with the dock's edge.
+        let (right, bottom) = (super::dock::BAR_EDGE, super::dock::DOCK_HEIGHT + 4.0);
         // Room above the dock, so long track lists scroll instead of running
         // off the top of the window.
         let max_height =

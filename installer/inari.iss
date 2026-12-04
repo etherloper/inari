@@ -91,3 +91,13 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\shell\open\command";
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; Inari's own updater runs this installer silently with /update=1 after
+; quitting; start the new version again once it's in place.
+; runasoriginaluser: as the user, not as the admin the install may run as.
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: IsUpdating
+
+[Code]
+function IsUpdating: Boolean;
+begin
+  Result := ExpandConstant('{param:update|0}') = '1';
+end;

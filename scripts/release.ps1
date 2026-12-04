@@ -22,6 +22,10 @@
 
 .EXAMPLE
     ./scripts/release.ps1
+
+.NOTES
+    Pushing a version tag runs this on GitHub Actions and publishes the
+    release there (.github/workflows/release.yml).
 #>
 param([switch]$SkipBuild, [switch]$NoInstaller)
 
@@ -40,6 +44,14 @@ function Find-Iscc {
         ForEach-Object { Join-Path $_.InstallLocation 'ISCC.exe' } |
         Where-Object { Test-Path $_ } |
         Select-Object -First 1
+}
+
+# Where Inno Setup installs by default, for when it isn't registered.
+function Find-IsccFallback {
+    @(
+        (Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 
 function Show-Artifact([string]$path) {
@@ -63,6 +75,7 @@ try {
     $iscc = $null
     if (-not $NoInstaller) {
         $iscc = Find-Iscc
+        if (-not $iscc) { $iscc = Find-IsccFallback }
         if (-not $iscc) {
             throw 'Inno Setup not found. Install it (https://jrsoftware.org/isinfo.php) or pass -NoInstaller.'
         }

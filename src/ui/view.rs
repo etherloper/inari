@@ -10,10 +10,9 @@ use gpui::{
 
 use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
-use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, format_time, sub_margin_for_overlay};
-use crate::settings::{DockStyle, ScrollAction};
+use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, sub_margin_for_overlay};
+use crate::settings::ScrollAction;
 
-pub(super) const CONTROLS_MAX_WIDTH: f32 = 760.0;
 pub(super) const PLAYLIST_WIDTH: f32 = 320.0;
 
 pub(super) fn icon(icon: Icon, size: f32) -> impl IntoElement {
@@ -265,161 +264,6 @@ impl PlayerView {
         )
     }
 
-    fn controls(&self, state: &PlayerState, window: &Window, cx: &mut Context<Self>) -> Div {
-        match Self::dock_style(cx) {
-            DockStyle::Bar => self.bar_controls(state, window, cx),
-            DockStyle::Floating => self.floating_controls(state, window, cx),
-        }
-    }
-
-    /// The IINA-style dock: a rounded panel floating above the video.
-    fn floating_controls(
-        &self,
-        state: &PlayerState,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let fullscreen = window.is_fullscreen();
-        let has_playlist = state.playlist.len() > 1;
-        let position = state.position.unwrap_or(0.0);
-        let duration = state.duration.unwrap_or(0.0);
-        let shown_position = self.seek_preview.map_or(position, |f| f64::from(f) * duration);
-        let right_label = if self.show_remaining && duration > 0.0 {
-            format!("−{}", format_time(duration - shown_position))
-        } else {
-            format_time(duration)
-        };
-        let transport = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button("prev", Icon::SkipPrev, 18.)
-                    .when(!has_playlist, |el| el.opacity(0.4))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_action_prev(window, cx);
-                    })),
-            )
-            .child(
-                icon_button("play", if state.paused { Icon::Play } else { Icon::Pause }, 26.)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_pause(&super::TogglePause, window, cx)
-                    })),
-            )
-            .child(
-                icon_button("next", Icon::SkipNext, 18.)
-                    .when(!has_playlist, |el| el.opacity(0.4))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_action_next(window, cx);
-                    })),
-            );
-
-        let extras = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button("tracks", Icon::Tracks, 18.)
-                    .when(self.panel == Panel::Tracks, |el| el.bg(theme::pressed()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Tracks, cx))),
-            )
-            .child(
-                icon_button("playlist", Icon::Playlist, 18.)
-                    .when(self.panel == Panel::Playlist, |el| el.bg(theme::pressed()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Playlist, cx))),
-            )
-            .child(
-                icon_button(
-                    "fullscreen",
-                    if fullscreen { Icon::FullscreenExit } else { Icon::Fullscreen },
-                    18.,
-                )
-                .on_click(|_, window, _| window.toggle_fullscreen()),
-            );
-
-        div()
-            .absolute()
-            .bottom(px(16.))
-            // The dock stays put when a side pane opens; the pane slides over it.
-            .left_0()
-            .right_0()
-            .px(px(16.))
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .id("controls")
-                    .occlude()
-                    .w_full()
-                    .max_w(px(CONTROLS_MAX_WIDTH))
-                    .px_3()
-                    .pt_2()
-                    .pb_3()
-                    .rounded(px(14.))
-                    .bg(theme::panel())
-                    .border_1()
-                    .border_color(theme::panel_border())
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.hovering_controls = *hovered;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .child(super::dock::floating_volume(self, state, cx)),
-                            )
-                            .child(transport)
-                            .child(div().flex_1().flex().justify_end().child(extras)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_1()
-                            .text_xs()
-                            .child(div().min_w(px(44.)).child(format_time(shown_position)))
-                            .child(self.seek_bar(state, DockStyle::Floating, cx))
-                            .child(
-                                div()
-                                    .id("duration")
-                                    .min_w(px(44.))
-                                    .flex()
-                                    .justify_end()
-                                    .cursor_pointer()
-                                    .child(right_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_remaining = !this.show_remaining;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-    }
-
-    fn on_action_next(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| {
-            p.playlist_next();
-            None
-        });
-    }
-
-    fn on_action_prev(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_player(cx, |p| {
-            p.playlist_prev();
-            None
-        });
-    }
-
     /// While a slider is being dragged, follow the mouse anywhere in the
     /// window (not just over the slider) until the button is released.
     fn drag_tracker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -539,7 +383,7 @@ impl Render for PlayerView {
                 Some((w, h)) if shown && !idle => sub_margin_for_overlay(
                     (viewport.width / px(1.), viewport.height / px(1.)),
                     w as f32 / h as f32,
-                    super::dock::dock_height(Self::dock_style(cx)) + 8.0,
+                    super::dock::DOCK_HEIGHT + 8.0,
                 ),
                 _ => DEFAULT_SUB_MARGIN,
             };
@@ -632,7 +476,7 @@ impl Render for PlayerView {
                 } else {
                     (super::CONTROLS_FADE_OUT, 1.0, 0.0)
                 };
-                el.child(self.controls(&state, window, cx).with_animation(
+                el.child(self.bar_controls(&state, window, cx).with_animation(
                     ElementId::NamedInteger("controls-fade".into(), generation),
                     Animation::new(duration).with_easing(ease_out_quint()),
                     move |el, delta| el.opacity(from + (to - from) * delta),

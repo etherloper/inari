@@ -1,8 +1,8 @@
 # Inari
 
-A cross-platform video player in the spirit of [IINA](https://github.com/iina/iina),
-built with Rust, [GPUI](https://www.gpui.rs/) for the interface and
-[libmpv](https://mpv.io/) for playback.
+The modern video player. Cross-platform, built with Rust,
+[GPUI](https://www.gpui.rs/) for the interface and [libmpv](https://mpv.io/) for
+playback.
 
 ## Download
 

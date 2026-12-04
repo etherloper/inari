@@ -16,9 +16,9 @@ use super::panels::{Listener, stepper, switch};
 use super::view::{icon, icon_button};
 use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
-use crate::settings::{DockStyle, HIDE_DELAYS, Language, SEEK_STEPS, ScrollAction, Settings};
+use crate::settings::{HIDE_DELAYS, Language, SEEK_STEPS, ScrollAction, Settings};
 use crate::storage;
-use crate::update::{self, UpdateStatus};
+use crate::update::{self, Installer, Progress, UpdateStatus};
 
 pub(super) const PANE_WIDTH: f32 = 380.0;
 const SLIDE_IN: Duration = Duration::from_millis(200);
@@ -325,19 +325,6 @@ fn controls(settings: &Settings) -> Vec<AnyElement> {
             })
             .collect(),
     );
-    let dock = segmented(
-        "dock-style",
-        DockStyle::ALL
-            .iter()
-            .map(|&style| {
-                (
-                    style.name().to_owned(),
-                    settings.dock_style == style,
-                    set(move |s| s.dock_style = style),
-                )
-            })
-            .collect(),
-    );
     let hide = segmented(
         "hide-after",
         HIDE_DELAYS
@@ -360,11 +347,6 @@ fn controls(settings: &Settings) -> Vec<AnyElement> {
         group(
             "Interface",
             vec![
-                stacked_row(
-                    "Control style",
-                    "A full-width bar along the bottom, or a floating panel.",
-                    dock,
-                ),
                 stacked_row("Hide controls after", "Without mouse movement.", hide),
                 row(
                     "Show remaining time",
@@ -659,6 +641,45 @@ impl PlayerView {
         }));
     }
 
+    /// Downloads the new installer, checks it, starts it and quits so it
+    /// can replace this copy. The installer reopens Inari when it's done.
+    fn start_update(&mut self, version: String, installer: Installer, cx: &mut Context<Self>) {
+        use futures::FutureExt as _;
+
+        let progress = Arc::new(Progress { received: 0.into(), total: installer.size });
+        self.update_status = UpdateStatus::Downloading { version, progress: progress.clone() };
+        cx.notify();
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let mut download = cx
+                .background_executor()
+                .spawn(async move { update::download(&installer, &progress) })
+                .fuse();
+            // Redraw the progress bar until the download finishes.
+            let result = loop {
+                let mut tick = cx.background_executor().timer(Duration::from_millis(200)).fuse();
+                futures::select! {
+                    result = download => break result,
+                    _ = tick => {
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result.and_then(|path| update::run_installer(&path)) {
+                    Ok(()) => {
+                        this.update_status = UpdateStatus::Installing;
+                        this.shutdown();
+                        cx.quit();
+                    }
+                    Err(err) => this.update_status = UpdateStatus::Failed(format!("{err:#}")),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let repo = update::github_repo();
         let header = div()
@@ -694,7 +715,18 @@ impl PlayerView {
                     format!("You're on the latest version ({}).", update::VERSION).into(),
                     Some(("Check again", self.check_listener(cx))),
                 ),
-                UpdateStatus::Available { version } => (
+                UpdateStatus::Available { version, installer: Some(installer) } => {
+                    let description = format!(
+                        "Version {version} is available ({:.1} MB).",
+                        installer.size as f64 / 1_048_576.0
+                    );
+                    let (version, installer) = (version.clone(), installer.clone());
+                    let install: Listener = Box::new(cx.listener(move |this, _, _, cx| {
+                        this.start_update(version.clone(), installer.clone(), cx);
+                    }));
+                    (description.into(), Some(("Update", install)))
+                }
+                UpdateStatus::Available { version, installer: None } => (
                     format!("Version {version} is available.").into(),
                     repo.map(|repo| {
                         let page = update::releases_page(repo);
@@ -702,6 +734,21 @@ impl PlayerView {
                         ("Download", open)
                     }),
                 ),
+                UpdateStatus::Downloading { version, progress } => {
+                    let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+                    (
+                        format!(
+                            "Downloading version {version}… {:.1} of {:.1} MB",
+                            mb(progress.received()),
+                            mb(progress.total)
+                        )
+                        .into(),
+                        None,
+                    )
+                }
+                UpdateStatus::Installing => {
+                    ("Starting the installer. Inari reopens when it's done.".into(), None)
+                }
                 UpdateStatus::NoReleases => (
                     "No releases have been published yet.".into(),
                     Some(("Check again", self.check_listener(cx))),
@@ -728,7 +775,8 @@ impl PlayerView {
                     .gap(px(2.))
                     .min_w_0()
                     .child(div().text_sm().child("Software update"))
-                    .child(div().text_xs().text_color(theme::text_muted()).child(description)),
+                    .child(div().text_xs().text_color(theme::text_muted()).child(description))
+                    .children(self.download_bar()),
             )
             .children(action.map(|(label, on_click)| {
                 let available = matches!(self.update_status, UpdateStatus::Available { .. });
@@ -763,6 +811,23 @@ impl PlayerView {
             ));
         }
         vec![header, group("Updates", rows)]
+    }
+
+    /// A thin bar under the description while an update downloads.
+    fn download_bar(&self) -> Option<impl IntoElement> {
+        let UpdateStatus::Downloading { progress, .. } = &self.update_status else {
+            return None;
+        };
+        let fraction = if progress.total > 0 {
+            (progress.received() as f32 / progress.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(
+            div().mt_1().w(px(220.)).h(px(4.)).rounded_full().bg(theme::track()).child(
+                div().h_full().w(gpui::relative(fraction)).rounded_full().bg(theme::active()),
+            ),
+        )
     }
 
     fn check_listener(&self, cx: &mut Context<Self>) -> Listener {

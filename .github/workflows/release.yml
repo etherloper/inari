@@ -1,0 +1,85 @@
+# Builds and publishes a release when a version tag is pushed:
+#
+#   git tag -a v0.3.0      # subject: "Inari 0.3.0", body: the release notes
+#   git push origin v0.3.0
+#
+# The tag must match the version in Cargo.toml. The tag message's body
+# becomes the top of the release notes (see .github/release-notes.md).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/checkout leaves the tag lightweight; fetch the annotated tag
+      # for its message.
+      - name: Fetch the tag
+        run: git fetch --force origin "refs/tags/${env:TAG}:refs/tags/${env:TAG}"
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) {
+            throw "Tag $env:TAG doesn't match version $version in Cargo.toml."
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      # The newest libmpv development build from shinchiro/mpv-winbuild-cmake
+      # (the x86-64 build that runs on any 64-bit CPU, not the -v3 one).
+      - name: Fetch libmpv
+        run: |
+          New-Item -ItemType Directory -Force mpv-dev, vendor/mpv | Out-Null
+          gh release download --repo shinchiro/mpv-winbuild-cmake `
+            --pattern 'mpv-dev-x86_64-2*-git-*.7z' --dir mpv-dev
+          $archive = Get-ChildItem mpv-dev/*.7z | Select-Object -First 1
+          if (-not $archive) { throw 'No libmpv archive found.' }
+          7z e $archive.FullName -ompv-dev/out libmpv-2.dll -r -y | Out-Null
+          Copy-Item mpv-dev/out/libmpv-2.dll vendor/mpv/
+          "LIBMPV=$($archive.Name)" >> $env:GITHUB_ENV
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build the installer and portable zip
+        run: ./scripts/release.ps1
+
+      - name: Publish the release
+        run: |
+          $name = "inari-$env:VERSION-windows-x64"
+          $setup = "dist/$name-setup.exe"
+          $zip = "dist/$name.zip"
+          $notes = (git tag -l --format='%(contents:body)' $env:TAG) -join "`n"
+          # A tag signature isn't part of the notes.
+          $notes = ($notes -split '-----BEGIN')[0].Trim()
+          $body = (Get-Content .github/release-notes.md -Raw).
+            Replace('{{NOTES}}', $notes).
+            Replace('{{VERSION}}', $env:VERSION).
+            Replace('{{SETUP_SHA256}}', (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()).
+            Replace('{{ZIP_SHA256}}', (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()).
+            Replace('{{LIBMPV}}', $env:LIBMPV)
+          Set-Content -Path release-notes.md -Value $body.Trim() -Encoding utf8
+          gh release create $env:TAG $setup $zip --title "Inari $env:VERSION" `
+            --notes-file release-notes.md --verify-tag

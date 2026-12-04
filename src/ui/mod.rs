@@ -161,9 +161,9 @@ pub struct PlayerView {
     last_activity: Instant,
     hide_task: Option<Task<()>>,
     hovering_controls: bool,
-    /// Pointer over the bar dock's volume button, which reveals its slider.
+    /// Pointer over the dock's volume pill, which reveals its slider.
     hovering_volume: bool,
-    /// Whether the bar's volume slider is open, and a counter bumped each
+    /// Whether the dock's volume slider is open, and a counter bumped each
     /// time that flips, restarting its slide animation.
     volume_open: bool,
     volume_generation: u64,

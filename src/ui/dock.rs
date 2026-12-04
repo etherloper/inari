@@ -1,12 +1,6 @@
-//! The control docks and their seek bar.
-//!
-//! Two styles, picked in Settings → Controls:
-//! - Bar: a shadow rising from the bottom edge with the title, frosted round
-//!   buttons, a full-width seek bar split at chapter marks and the times.
-//! - Floating: IINA-like. A rounded panel above the video (see `floating`).
-//!
-//! Both share the seek bar, which shows chapters as separate segments and
-//! names the chapter under the pointer in its hover tooltip.
+//! The control dock: a shadow rising from the bottom edge with the title,
+//! frosted round buttons, a full-width seek bar split at chapter marks
+//! (naming the chapter under the pointer in its tooltip) and the times.
 
 use std::time::Duration;
 
@@ -18,48 +12,33 @@ use gpui::{
     svg,
 };
 
-use super::view::{icon, icon_button};
+use super::view::icon;
 use super::{Drag, Osd, Panel, PlayerView, SettingsPage, theme};
 use crate::assets::Icon;
 use crate::player::{PlayerState, TrackKind, chapter_segments, format_time};
-use crate::settings::{DockStyle, Settings};
 
-/// Distance from the window's bottom edge to the top of each dock, so other
-/// things (subtitles, the quick settings menu) can stay clear of it.
-pub(super) fn dock_height(style: DockStyle) -> f32 {
-    match style {
-        // Button row, seek bar and times, with the gaps and padding around them.
-        DockStyle::Bar => {
-            BAR_BOTTOM + TIME_ROW_HEIGHT + BAR_GAP + BAR_SEEK_HEIGHT + BAR_GAP + TOP_ROW_HEIGHT
-        }
-        DockStyle::Floating => 16.0 + 92.0,
-    }
-}
+/// Distance from the window's bottom edge to the top of the dock (its
+/// button row, seek bar and times, with the gaps and padding around them),
+/// so other things (subtitles, the quick settings menu) can stay clear of it.
+pub(super) const DOCK_HEIGHT: f32 =
+    BAR_BOTTOM + TIME_ROW_HEIGHT + BAR_GAP + BAR_SEEK_HEIGHT + BAR_GAP + TOP_ROW_HEIGHT;
 
-/// Side margin of the bar dock, shared by the menus that open above it.
+/// Side margin of the dock, shared by the menus that open above it.
 pub(super) const BAR_EDGE: f32 = 32.0;
 const BAR_BOTTOM: f32 = 18.0;
 const BAR_GAP: f32 = 8.0;
 const BAR_SEEK_HEIGHT: f32 = 22.0;
-const FLOATING_SEEK_HEIGHT: f32 = 18.0;
 const TIME_ROW_HEIGHT: f32 = 20.0;
 const GLASS_BUTTON: f32 = 44.0;
 /// The chapter and title lines, which stand taller than the buttons beside them.
 const TOP_ROW_HEIGHT: f32 = 50.0;
 const SCRIM_HEIGHT: f32 = 240.0;
-/// The bar's volume drawer: padding, slider, gap and level readout.
+/// The volume drawer: padding, slider, gap and level readout.
 const VOLUME_SLIDER_WIDTH: f32 = 104.0;
 const VOLUME_READOUT_WIDTH: f32 = 24.0;
 const VOLUME_DRAWER_WIDTH: f32 = 10.0 + VOLUME_SLIDER_WIDTH + 10.0 + VOLUME_READOUT_WIDTH + 14.0;
 const VOLUME_REVEAL: Duration = Duration::from_millis(260);
 const SEGMENT_GROW: Duration = Duration::from_millis(140);
-
-fn seek_height(style: DockStyle) -> f32 {
-    match style {
-        DockStyle::Bar => BAR_SEEK_HEIGHT,
-        DockStyle::Floating => FLOATING_SEEK_HEIGHT,
-    }
-}
 
 /// A round frosted-glass button. Selected ones turn solid white, with a
 /// dark glyph, for "this is on" or "this menu is open".
@@ -96,19 +75,10 @@ fn glass_button(id: &'static str, glyph: Icon, size: f32, selected: bool) -> Sta
 }
 
 impl PlayerView {
-    pub(super) fn dock_style(cx: &Context<Self>) -> DockStyle {
-        cx.global::<Settings>().dock_style
-    }
-
     /// The seek bar: a track split into one segment per chapter, a played
     /// fill, a lighter fill up to the pointer, and a tooltip with the time and
     /// chapter under the pointer.
-    pub(super) fn seek_bar(
-        &self,
-        state: &PlayerState,
-        style: DockStyle,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn seek_bar(&self, state: &PlayerState, cx: &mut Context<Self>) -> impl IntoElement {
         let progress = self.seek_preview.unwrap_or_else(|| state.progress());
         let bounds = self.seek_bounds.clone();
         let duration = state.duration.unwrap_or(0.0);
@@ -117,24 +87,17 @@ impl PlayerView {
         let chaptered = segments.len() > 1;
         let hover = self.seek_hover.filter(|_| seekable);
         let active = hover.is_some() || self.drag == Some(Drag::Seek);
-        let bar = style == DockStyle::Bar;
-        let hit = seek_height(style);
-        // Bar: the track thickens a little under the pointer, and the hovered
+        // The track thickens a little under the pointer, and the hovered
         // chapter grows taller so it reads as the one you'd land in.
-        let (rest, grown, track_height) =
-            if bar { (if active { 6.0 } else { 5.0 }, 11.0, 12.0) } else { (4.0, 4.0, 7.0) };
-        let (preview_color, fill_color) = if bar {
-            (rgba(0xffffff33), theme::text())
-        } else {
-            (rgba(0xffffff40), theme::active())
-        };
+        let rest = if active { 6.0 } else { 5.0 };
+        let grown = 11.0;
 
-        let track = div().relative().w_full().h(px(track_height)).children(
-            segments.iter().enumerate().map(|(i, &(start, end))| {
+        let track = div().relative().w_full().h(px(12.)).children(segments.iter().enumerate().map(
+            |(i, &(start, end))| {
                 let span = end - start;
                 let fill = ((progress - start) / span).clamp(0.0, 1.0);
                 let hover_fill = hover.map_or(0.0, |h| ((h - start) / span).clamp(0.0, 1.0));
-                let hovered = bar && chaptered && hover.is_some_and(|h| h >= start && h < end);
+                let hovered = chaptered && hover.is_some_and(|h| h >= start && h < end);
                 let last = i + 1 == segments.len();
                 let segment = div()
                     .relative()
@@ -151,11 +114,17 @@ impl PlayerView {
                                 .top_0()
                                 .h_full()
                                 .w(relative(hover_fill))
-                                .bg(preview_color),
+                                .bg(rgba(0xffffff33)),
                         )
                     })
                     .child(
-                        div().absolute().left_0().top_0().h_full().w(relative(fill)).bg(fill_color),
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h_full()
+                            .w(relative(fill))
+                            .bg(theme::text()),
                     );
                 let segment = if hovered {
                     segment
@@ -175,60 +144,41 @@ impl PlayerView {
                     .left(relative(start))
                     .w(relative(span))
                     // The gap between chapters.
-                    .when(!last, |el| el.pr(px(if bar { 3. } else { 2. })))
+                    .when(!last, |el| el.pr(px(3.)))
                     .flex()
                     .items_center()
                     .child(segment)
-            }),
-        );
+            },
+        ));
 
         let tooltip = hover.map(|fraction| {
             let time = f64::from(fraction) * duration;
             let chapter = state.chapter_at(time).and_then(|c| c.title.clone());
-            let width = if bar { 160.0 } else { 180.0 };
-            let card = if bar {
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .max_w(px(width))
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .bg(rgba(0x14141ce6))
-                    .border_1()
-                    .border_color(rgba(0xffffff33))
-                    .shadow(theme::glass_shadow())
-                    .child(
-                        div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format_time(time)),
-                    )
-                    .children(chapter.map(|title| {
-                        div()
-                            .max_w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(title)
-                    }))
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .max_w(px(width))
-                    .px_2()
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(theme::panel())
-                    .text_xs()
-                    .children(chapter.map(|title| {
-                        div().max_w_full().truncate().font_weight(FontWeight::MEDIUM).child(title)
-                    }))
-                    .child(format_time(time))
-            };
+            let width = 160.0;
+            let card = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .max_w(px(width))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .bg(rgba(0x14141ce6))
+                .border_1()
+                .border_color(rgba(0xffffff33))
+                .shadow(theme::glass_shadow())
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format_time(time)))
+                .children(chapter.map(|title| {
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(title)
+                }));
             div()
                 .absolute()
-                .bottom(px(hit + if bar { 4.0 } else { 6.0 }))
+                .bottom(px(BAR_SEEK_HEIGHT + 4.0))
                 .left(relative(fraction))
                 .ml(px(-width / 2.0))
                 .w(px(width))
@@ -237,20 +187,19 @@ impl PlayerView {
                 .child(card)
         });
 
-        // Floating: the knob is always there. Bar: it appears on hover.
-        let show_knob = seekable && (!bar || active);
-        let knob = if bar { 16.0 } else { 13.0 };
+        // The knob appears on hover.
+        let knob = 16.0;
         div()
             .id("seek")
             .relative()
             .flex_1()
-            .h(px(hit))
+            .h(px(BAR_SEEK_HEIGHT))
             .flex()
             .items_center()
             .when(seekable, |el| el.cursor_pointer())
             .child(canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {}).absolute().size_full())
             .child(track)
-            .when(show_knob, |el| {
+            .when(seekable && active, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -349,7 +298,7 @@ impl PlayerView {
             )
     }
 
-    /// Notes when the bar's volume drawer should open or close, restarting
+    /// Notes when the volume drawer should open or close, restarting
     /// its slide. It stays open while the pointer is over the volume pill,
     /// and while the slider is being dragged.
     pub(super) fn track_volume_reveal(&mut self) {
@@ -484,7 +433,7 @@ impl PlayerView {
             }))
     }
 
-    /// The bar dock: title and buttons, the seek bar, then the times.
+    /// The dock: title and buttons, the seek bar, then the times.
     pub(super) fn bar_controls(
         &self,
         state: &PlayerState,
@@ -630,26 +579,8 @@ impl PlayerView {
                         cx.notify();
                     }))
                     .child(top_row)
-                    .child(div().flex().child(self.seek_bar(state, DockStyle::Bar, cx)))
+                    .child(div().flex().child(self.seek_bar(state, cx)))
                     .child(times),
             )
     }
-}
-
-/// The floating dock's volume control: a mute button and an always-visible slider.
-pub(super) fn floating_volume(
-    view: &PlayerView,
-    state: &PlayerState,
-    cx: &mut Context<PlayerView>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(icon_button("mute", PlayerView::volume_icon(state), 18.).on_click(cx.listener(
-            |this, _, window, cx| {
-                this.toggle_mute(&super::ToggleMute, window, cx);
-            },
-        )))
-        .child(view.volume_slider(state, 84., cx))
 }

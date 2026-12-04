@@ -75,7 +75,7 @@ pub fn sidebar() -> Rgba {
     rgba(0x161618f5)
 }
 
-/// Frosted glass for the bar dock's round buttons: a dark tint that mutes
+/// Frosted glass for the dock's round buttons: a dark tint that mutes
 /// the picture, a milky wash on top and a bright rim.
 pub fn glass() -> Rgba {
     rgba(0x14141c73)
