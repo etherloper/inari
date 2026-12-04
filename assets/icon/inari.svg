@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#333338"/>
+      <stop offset="1" stop-color="#131315"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.2"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.42">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#cfcfd6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded-square tile with a faint top rim light and a soft centre glow. -->
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#bg)"/>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#glow)"/>
+  <rect x="66" y="66" width="892" height="892" rx="206" fill="none" stroke="url(#rim)" stroke-width="4"/>
+
+  <!--
+    Two layered play triangles (equilateral, 384 tall, rounded by a 72px
+    round-join stroke). The echo sits 128px behind the main mark. The pair is
+    centred on the tile: the bounding box sits just right of centre so the
+    visual weight, which leans towards the solid front triangle's flat side,
+    lands in the middle. Vertically both are centred on 512.
+  -->
+  <g opacity="0.3">
+    <path d="M292 320 L292 704 L625 512 Z" fill="url(#mark)"
+          stroke="url(#mark)" stroke-width="72" stroke-linejoin="round"/>
+  </g>
+  <path d="M420 320 L420 704 L753 512 Z" fill="url(#mark)"
+        stroke="url(#mark)" stroke-width="72" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,76 @@
+//! Colours and fonts. The interface floats over video, so everything sits on
+//! translucent dark surfaces with near-white text (well above WCAG AA).
+
+use gpui::{Hsla, Rgba, rgb, rgba};
+
+pub fn text() -> Rgba {
+    rgba(0xf5f5f7f0)
+}
+
+/// Secondary text: ~#a8a8ad on the panel colour, a 7:1 contrast ratio.
+pub fn text_muted() -> Rgba {
+    rgba(0xffffffa6)
+}
+
+pub fn panel() -> Rgba {
+    rgba(0x1c1c1ff0)
+}
+
+pub fn panel_border() -> Rgba {
+    rgba(0xffffff1f)
+}
+
+pub fn hover() -> Rgba {
+    rgba(0xffffff1a)
+}
+
+pub fn pressed() -> Rgba {
+    rgba(0xffffff2e)
+}
+
+pub fn track() -> Rgba {
+    rgba(0xffffff40)
+}
+
+/// Inari red, after the torii gates of Inari shrines. Kept for things that
+/// need attention (errors, volume boost); active states are neutral white.
+pub fn danger() -> Rgba {
+    rgb(0xe5484d)
+}
+
+/// Fill of active controls: switches, the seek bar, the selected preset.
+pub fn active() -> Rgba {
+    rgb(0xf5f5f7)
+}
+
+/// Text and knobs drawn on top of [`active`].
+pub fn on_active() -> Rgba {
+    rgb(0x1c1c1f)
+}
+
+/// Background of the selected row in a list (current playlist entry).
+pub fn selected() -> Rgba {
+    rgba(0xffffff24)
+}
+
+pub fn backdrop() -> Hsla {
+    gpui::black()
+}
+
+pub fn welcome_backdrop() -> Rgba {
+    rgb(0x141416)
+}
+
+pub const FONT: &str = if cfg!(target_os = "windows") {
+    "Segoe UI"
+} else if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else {
+    "Noto Sans"
+};
+
+/// The playlist sidebar sits over video for long stretches, so it's nearly
+/// opaque to keep its text readable whatever is playing.
+pub fn sidebar() -> Rgba {
+    rgba(0x161618f5)
+}

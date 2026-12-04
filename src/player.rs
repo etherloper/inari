@@ -1,0 +1,891 @@
+//! Player model: owns the mpv instance and the video output, and mirrors the
+//! mpv properties the UI shows. Free of GPUI so it can be reasoned about and
+//! tested on its own.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use crate::mpv::{Event, Format, Mpv, PropertyValue};
+use crate::video::VideoOutput;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+impl TrackKind {
+    fn from_mpv(kind: &str) -> Option<Self> {
+        match kind {
+            "video" => Some(Self::Video),
+            "audio" => Some(Self::Audio),
+            "sub" => Some(Self::Subtitle),
+            _ => None,
+        }
+    }
+
+    /// The mpv property that selects a track of this kind.
+    fn property(self) -> &'static str {
+        match self {
+            Self::Video => "vid",
+            Self::Audio => "aid",
+            Self::Subtitle => "sid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<i64>,
+    pub sample_rate: Option<i64>,
+    /// Clockwise rotation from the file's metadata (phone videos), in degrees.
+    pub rotation: Option<i64>,
+    pub selected: bool,
+    pub default: bool,
+    pub external: bool,
+}
+
+impl Track {
+    /// Human-readable name, e.g. "English · Commentary".
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(lang) = &self.lang {
+            parts.push(language_name(lang).to_owned());
+        }
+        if let Some(title) = &self.title
+            && parts.first().is_none_or(|lang| lang != title)
+        {
+            parts.push(title.clone());
+        }
+        if parts.is_empty() {
+            parts.push(format!("Track {}", self.id));
+        }
+        parts.join(" · ")
+    }
+
+    /// Technical details, e.g. "AAC · 5.1 · 48 kHz".
+    pub fn details(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(codec) = &self.codec {
+            parts.push(codec_name(codec));
+        }
+        if let Some(channels) = self.channels {
+            parts.push(channel_layout(channels));
+        }
+        if let Some(rate) = self.sample_rate.filter(|r| *r > 0) {
+            let khz = rate as f64 / 1000.0;
+            parts.push(if khz.fract() == 0.0 {
+                format!("{khz:.0} kHz")
+            } else {
+                format!("{khz} kHz")
+            });
+        }
+        if self.external {
+            parts.push("External".to_owned());
+        }
+        parts.join(" · ")
+    }
+}
+
+fn codec_name(codec: &str) -> String {
+    match codec {
+        "subrip" => "SRT".to_owned(),
+        "ass" | "ssa" => "ASS".to_owned(),
+        "hdmv_pgs_subtitle" => "PGS".to_owned(),
+        "dvd_subtitle" => "VobSub".to_owned(),
+        "webvtt" => "WebVTT".to_owned(),
+        "eac3" => "E-AC-3".to_owned(),
+        "truehd" => "TrueHD".to_owned(),
+        "opus" => "Opus".to_owned(),
+        "vorbis" => "Vorbis".to_owned(),
+        other => other.to_uppercase(),
+    }
+}
+
+fn channel_layout(channels: i64) -> String {
+    match channels {
+        1 => "Mono".to_owned(),
+        2 => "Stereo".to_owned(),
+        6 => "5.1".to_owned(),
+        8 => "7.1".to_owned(),
+        n => format!("{n} ch"),
+    }
+}
+
+/// Maps common ISO 639 codes to English names; unknown codes pass through.
+fn language_name(code: &str) -> &str {
+    match code {
+        "en" | "eng" => "English",
+        "ja" | "jpn" => "Japanese",
+        "fr" | "fre" | "fra" => "French",
+        "de" | "ger" | "deu" => "German",
+        "es" | "spa" => "Spanish",
+        "it" | "ita" => "Italian",
+        "pt" | "por" => "Portuguese",
+        "ru" | "rus" => "Russian",
+        "zh" | "chi" | "zho" => "Chinese",
+        "ko" | "kor" => "Korean",
+        "nl" | "dut" | "nld" => "Dutch",
+        "sv" | "swe" => "Swedish",
+        "pl" | "pol" => "Polish",
+        "ar" | "ara" => "Arabic",
+        "hi" | "hin" => "Hindi",
+        _ => code,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistEntry {
+    pub filename: String,
+    pub title: Option<String>,
+    pub current: bool,
+}
+
+impl PlaylistEntry {
+    pub fn display_name(&self) -> String {
+        self.title.clone().unwrap_or_else(|| {
+            Path::new(&self.filename)
+                .file_name()
+                .map_or_else(|| self.filename.clone(), |n| n.to_string_lossy().into_owned())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerState {
+    pub media_title: Option<String>,
+    pub path: Option<String>,
+    pub duration: Option<f64>,
+    pub position: Option<f64>,
+    pub paused: bool,
+    pub idle: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub sub_delay: f64,
+    pub sub_scale: f64,
+    pub audio_delay: f64,
+    pub sub_visible: bool,
+    /// Repeat the current file (mpv's loop-file).
+    pub looping: bool,
+    /// Video mirrored left to right.
+    pub flipped: bool,
+    pub video_size: Option<(u32, u32)>,
+    pub tracks: Vec<Track>,
+    pub playlist: Vec<PlaylistEntry>,
+    pub playlist_pos: Option<usize>,
+}
+
+impl Default for PlayerState {
+    fn default() -> Self {
+        Self {
+            media_title: None,
+            path: None,
+            duration: None,
+            position: None,
+            paused: false,
+            idle: true,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            sub_delay: 0.0,
+            sub_scale: 1.0,
+            audio_delay: 0.0,
+            sub_visible: true,
+            looping: false,
+            flipped: false,
+            video_size: None,
+            tracks: Vec::new(),
+            playlist: Vec::new(),
+            playlist_pos: None,
+        }
+    }
+}
+
+impl PlayerState {
+    pub fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(move |t| t.kind == kind)
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video_size.is_some()
+    }
+
+    pub fn progress(&self) -> f32 {
+        match (self.position, self.duration) {
+            (Some(pos), Some(dur)) if dur > 0.0 => (pos / dur).clamp(0.0, 1.0) as f32,
+            _ => 0.0,
+        }
+    }
+}
+
+/// Something the UI should react to beyond re-rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notice {
+    FileLoaded,
+    StartFile,
+    VideoSizeChanged,
+    PlaybackError(String),
+    Shutdown,
+}
+
+#[derive(Clone, Copy)]
+enum Prop {
+    TimePos,
+    Duration,
+    Pause,
+    Volume,
+    Mute,
+    Speed,
+    MediaTitle,
+    Path,
+    IdleActive,
+    TrackList,
+    Playlist,
+    PlaylistPos,
+    Width,
+    Height,
+    SubDelay,
+    SubScale,
+    AudioDelay,
+    SubVisibility,
+}
+
+const OBSERVED: &[(Prop, &str, Format)] = &[
+    (Prop::TimePos, "time-pos", Format::Double),
+    (Prop::Duration, "duration", Format::Double),
+    (Prop::Pause, "pause", Format::Flag),
+    (Prop::Volume, "volume", Format::Double),
+    (Prop::Mute, "mute", Format::Flag),
+    (Prop::Speed, "speed", Format::Double),
+    (Prop::MediaTitle, "media-title", Format::String),
+    (Prop::Path, "path", Format::String),
+    (Prop::IdleActive, "idle-active", Format::Flag),
+    (Prop::TrackList, "track-list", Format::None),
+    (Prop::Playlist, "playlist", Format::None),
+    (Prop::PlaylistPos, "playlist-pos", Format::Int),
+    (Prop::Width, "dwidth", Format::Int),
+    (Prop::Height, "dheight", Format::Int),
+    (Prop::SubDelay, "sub-delay", Format::Double),
+    (Prop::SubScale, "sub-scale", Format::Double),
+    (Prop::AudioDelay, "audio-delay", Format::Double),
+    (Prop::SubVisibility, "sub-visibility", Format::Flag),
+];
+
+pub const VOLUME_MAX: f64 = 130.0;
+pub const SPEED_STEPS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
+/// Range of the speed slider; presets and keys can go faster (up to 4×).
+pub const SPEED_SLIDER_MIN: f64 = 0.25;
+pub const SPEED_SLIDER_MAX: f64 = 2.0;
+
+pub struct Player {
+    // Field order matters: the video thread holds a render context that must
+    // be freed before the mpv handle is destroyed.
+    video: VideoOutput,
+    mpv: Arc<Mpv>,
+    pub state: PlayerState,
+    has_file: bool,
+    sub_margin: Option<f64>,
+    /// Rotation the `@inari-rotate` filter currently applies, in degrees.
+    rotation: i64,
+}
+
+/// mpv's default `sub-margin-y`.
+pub const DEFAULT_SUB_MARGIN: f64 = 34.0;
+
+/// The `sub-margin-y` that keeps subtitles clear of an overlay covering the
+/// bottom `covered` logical pixels of a `viewport`, for video of `video_aspect`
+/// (width / height) letterboxed into it.
+pub fn sub_margin_for_overlay(viewport: (f32, f32), video_aspect: f32, covered: f32) -> f64 {
+    let (vw, vh) = viewport;
+    if vw <= 0.0 || vh <= 0.0 || video_aspect <= 0.0 {
+        return DEFAULT_SUB_MARGIN;
+    }
+    let shown_height = vh.min(vw / video_aspect);
+    let video_bottom = (vh + shown_height) / 2.0;
+    let overlap = (video_bottom - (vh - covered)).max(0.0);
+    // mpv scales subtitle metrics as if the video were 720 lines tall.
+    DEFAULT_SUB_MARGIN + f64::from(overlap / shown_height * 720.0)
+}
+
+pub struct PlayerConfig {
+    pub watch_later_dir: Option<PathBuf>,
+    /// Options from the user's settings (see `Settings::mpv_options`).
+    pub options: Vec<(&'static str, String)>,
+    /// Volume to start at, in percent.
+    pub volume: f64,
+}
+
+impl Player {
+    /// `on_wakeup` runs on mpv's threads when events are pending; `on_frame`
+    /// runs on the video thread when a frame is ready. Both should only
+    /// schedule work on the UI thread.
+    pub fn new(
+        config: &PlayerConfig,
+        on_wakeup: impl Fn() + Send + Sync + 'static,
+        on_frame: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
+        let watch_later =
+            config.watch_later_dir.as_ref().map(|dir| dir.to_string_lossy().into_owned());
+        let mut options: Vec<(&str, &str)> = vec![
+            // Frames go through the render API rather than an mpv window.
+            ("vo", "libmpv"),
+            // Don't read the user's mpv config or key bindings; Inari owns the UI.
+            ("config", "no"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("osc", "no"),
+            ("osd-level", "0"),
+            ("idle", "yes"),
+            // Stay on the last frame when a file ends, like IINA.
+            ("keep-open", "yes"),
+            ("volume-max", "130"),
+            // Resume position and track choices only, not volume or speed.
+            ("watch-later-options", "start,aid,sid"),
+            ("ytdl", "no"),
+            ("terminal", "no"),
+            ("screenshot-directory", "~~desktop/"),
+            // The software renderer ignores rotation metadata, so Inari
+            // rotates with a filter instead (see `apply_rotation`).
+            ("video-rotate", "no"),
+        ];
+        if let Some(dir) = &watch_later {
+            options.push(("watch-later-directory", dir));
+        }
+        let volume = config.volume.clamp(0.0, VOLUME_MAX).to_string();
+        options.push(("volume", &volume));
+        options.extend(config.options.iter().map(|(name, value)| (*name, value.as_str())));
+        let mpv = Arc::new(Mpv::new(&options)?);
+        mpv.request_log_messages("warn")?;
+        for (index, (_, name, format)) in OBSERVED.iter().enumerate() {
+            mpv.observe_property(index as u64, name, *format)?;
+        }
+        mpv.set_wakeup_callback(on_wakeup);
+        let video = VideoOutput::spawn(mpv.clone(), on_frame)?;
+        Ok(Self {
+            video,
+            mpv,
+            state: PlayerState::default(),
+            has_file: false,
+            sub_margin: None,
+            rotation: 0,
+        })
+    }
+
+    pub fn video(&self) -> &VideoOutput {
+        &self.video
+    }
+
+    /// Applies all pending mpv events to `state`.
+    pub fn process_events(&mut self) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        while let Some(event) = self.mpv.next_event() {
+            match event {
+                Event::PropertyChange { id, value, .. } => {
+                    let Some((prop, _, _)) = usize::try_from(id).ok().and_then(|i| OBSERVED.get(i))
+                    else {
+                        continue;
+                    };
+                    if let Some(notice) = self.apply_property(*prop, value) {
+                        notices.push(notice);
+                    }
+                }
+                Event::StartFile => {
+                    self.has_file = true;
+                    notices.push(Notice::StartFile);
+                }
+                Event::FileLoaded => notices.push(Notice::FileLoaded),
+                Event::EndFile { error: Some(error) } => notices.push(Notice::PlaybackError(error)),
+                Event::EndFile { error: None } | Event::VideoReconfig => {}
+                Event::Shutdown => notices.push(Notice::Shutdown),
+                Event::Log { level, prefix, text } => {
+                    eprintln!("mpv [{level}] {prefix}: {text}");
+                }
+            }
+        }
+        notices
+    }
+
+    fn apply_property(&mut self, prop: Prop, value: PropertyValue) -> Option<Notice> {
+        // These are observed without a value and re-read in full.
+        match prop {
+            Prop::TrackList => {
+                self.state.tracks = self.read_tracks();
+                self.apply_rotation();
+                return None;
+            }
+            Prop::Playlist => {
+                self.state.playlist = self.read_playlist();
+                return None;
+            }
+            Prop::Width | Prop::Height => {
+                let size = match (
+                    self.mpv.get_property_int("dwidth"),
+                    self.mpv.get_property_int("dheight"),
+                ) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => {
+                        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+                    }
+                    _ => None,
+                };
+                if size == self.state.video_size {
+                    return None;
+                }
+                self.state.video_size = size;
+                return Some(Notice::VideoSizeChanged);
+            }
+            _ => {}
+        }
+        let state = &mut self.state;
+        let double = |v: &PropertyValue| match v {
+            PropertyValue::Double(d) => Some(*d),
+            _ => None,
+        };
+        let flag = |v: &PropertyValue| matches!(v, PropertyValue::Flag(true));
+        let string = |v: PropertyValue| match v {
+            PropertyValue::String(s) if !s.is_empty() => Some(s),
+            _ => None,
+        };
+        match prop {
+            Prop::TimePos => state.position = double(&value),
+            Prop::Duration => state.duration = double(&value),
+            Prop::Pause => state.paused = flag(&value),
+            Prop::Volume => state.volume = double(&value).unwrap_or(state.volume),
+            Prop::Mute => state.muted = flag(&value),
+            Prop::Speed => state.speed = double(&value).unwrap_or(1.0),
+            Prop::SubDelay => state.sub_delay = double(&value).unwrap_or(0.0),
+            Prop::SubScale => state.sub_scale = double(&value).unwrap_or(1.0),
+            Prop::AudioDelay => state.audio_delay = double(&value).unwrap_or(0.0),
+            Prop::SubVisibility => state.sub_visible = flag(&value),
+            Prop::MediaTitle => state.media_title = string(value),
+            Prop::Path => state.path = string(value),
+            Prop::IdleActive => state.idle = flag(&value),
+            Prop::PlaylistPos => {
+                state.playlist_pos = match value {
+                    PropertyValue::Int(i) => usize::try_from(i).ok(),
+                    _ => None,
+                };
+            }
+            Prop::TrackList | Prop::Playlist | Prop::Width | Prop::Height => {}
+        }
+        None
+    }
+
+    fn read_tracks(&self) -> Vec<Track> {
+        let count = self.mpv.get_property_int("track-list/count").unwrap_or(0);
+        (0..count)
+            .filter_map(|i| {
+                let key = |field: &str| format!("track-list/{i}/{field}");
+                let get = |field: &str| self.mpv.get_property_string(&key(field));
+                let int = |field: &str| self.mpv.get_property_int(&key(field));
+                let flag = |field: &str| self.mpv.get_property_flag(&key(field)) == Some(true);
+                Some(Track {
+                    id: int("id")?,
+                    kind: TrackKind::from_mpv(&get("type")?)?,
+                    title: get("title"),
+                    lang: get("lang"),
+                    codec: get("codec"),
+                    channels: int("demux-channel-count"),
+                    sample_rate: int("demux-samplerate"),
+                    rotation: int("demux-rotation"),
+                    selected: flag("selected"),
+                    default: flag("default"),
+                    external: flag("external"),
+                })
+            })
+            .collect()
+    }
+
+    /// Rotates the video to match the selected track's metadata. The filter
+    /// goes first in the chain so later ones (the flip) act on the upright picture.
+    fn apply_rotation(&mut self) {
+        let rotation = self
+            .state
+            .tracks_of(TrackKind::Video)
+            .find(|t| t.selected)
+            .and_then(|t| t.rotation)
+            .unwrap_or(0)
+            .rem_euclid(360);
+        if rotation == self.rotation {
+            return;
+        }
+        if self.rotation != 0 {
+            self.run(&["vf", "remove", "@inari-rotate"]);
+        }
+        self.rotation = rotation;
+        if let Some(filter) = rotation_filter(rotation) {
+            self.run(&["vf", "pre", &format!("@inari-rotate:lavfi=[{filter}]")]);
+        }
+    }
+
+    fn read_playlist(&self) -> Vec<PlaylistEntry> {
+        let count = self.mpv.get_property_int("playlist/count").unwrap_or(0);
+        (0..count)
+            .filter_map(|i| {
+                Some(PlaylistEntry {
+                    filename: self.mpv.get_property_string(&format!("playlist/{i}/filename"))?,
+                    title: self.mpv.get_property_string(&format!("playlist/{i}/title")),
+                    current: self.mpv.get_property_flag(&format!("playlist/{i}/current"))
+                        == Some(true),
+                })
+            })
+            .collect()
+    }
+
+    fn run(&self, args: &[&str]) {
+        if let Err(err) = self.mpv.command(args) {
+            eprintln!("inari: {err:#}");
+        }
+    }
+
+    /// Opens files. With `append`, they are added to the playlist (and played
+    /// if nothing is playing); otherwise they replace it.
+    pub fn open(&mut self, paths: &[PathBuf], append: bool) {
+        if !append {
+            self.save_position();
+        }
+        let append = append && !self.state.idle;
+        for (i, path) in paths.iter().enumerate() {
+            let path = path.to_string_lossy();
+            let mode = if i == 0 && !append { "replace" } else { "append-play" };
+            self.run(&["loadfile", &path, mode]);
+        }
+        if !append {
+            self.set_paused(false);
+        }
+    }
+
+    /// Records the current position so the file resumes there next time.
+    pub fn save_position(&self) {
+        if self.has_file && !self.state.idle {
+            self.run(&["write-watch-later-config"]);
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        // At the end of a file (keep-open), unpausing should start over.
+        let at_end = match (self.state.position, self.state.duration) {
+            (Some(pos), Some(dur)) => self.state.paused && dur - pos < 0.25,
+            _ => false,
+        };
+        if at_end {
+            self.run(&["seek", "0", "absolute"]);
+        }
+        self.run(&["cycle", "pause"]);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        if let Err(err) = self.mpv.set_property_flag("pause", paused) {
+            eprintln!("inari: {err:#}");
+        }
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        self.run(&["seek", &seconds.to_string(), "relative"]);
+    }
+
+    /// Seeks to a fraction of the duration. `exact` is slower but lands on
+    /// the precise frame; use it when the user releases the seek bar.
+    pub fn seek_fraction(&self, fraction: f32, exact: bool) {
+        let mode = if exact { "absolute-percent+exact" } else { "absolute-percent+keyframes" };
+        let percent = (f64::from(fraction) * 100.0).clamp(0.0, 100.0);
+        if let Err(err) = self.mpv.command_async(&["seek", &percent.to_string(), mode]) {
+            eprintln!("inari: {err:#}");
+        }
+    }
+
+    pub fn frame_step(&self, forward: bool) {
+        self.run(&[if forward { "frame-step" } else { "frame-back-step" }]);
+    }
+
+    pub fn set_volume(&mut self, volume: f64) {
+        let volume = volume.clamp(0.0, VOLUME_MAX);
+        if let Err(err) = self.mpv.set_property_double("volume", volume) {
+            eprintln!("inari: {err:#}");
+        }
+        // Reflect immediately so sliders don't jump back before mpv's echo.
+        self.state.volume = volume;
+        if self.state.muted && volume > 0.0 {
+            self.set_muted(false);
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        if let Err(err) = self.mpv.set_property_flag("mute", muted) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.muted = muted;
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        let speed = speed.clamp(0.1, 8.0);
+        if let Err(err) = self.mpv.set_property_double("speed", speed) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.speed = speed;
+    }
+
+    /// Moves to the next or previous preset speed.
+    pub fn step_speed(&mut self, faster: bool) {
+        let current = self.state.speed;
+        let next = if faster {
+            SPEED_STEPS.iter().copied().find(|s| *s > current + 1e-6)
+        } else {
+            SPEED_STEPS.iter().rev().copied().find(|s| *s < current - 1e-6)
+        };
+        if let Some(speed) = next {
+            self.set_speed(speed);
+        }
+    }
+
+    pub fn select_track(&self, kind: TrackKind, id: Option<i64>) {
+        let value = id.map_or_else(|| "no".to_owned(), |id| id.to_string());
+        if let Err(err) = self.mpv.set_property_string(kind.property(), &value) {
+            eprintln!("inari: {err:#}");
+        }
+    }
+
+    pub fn cycle_track(&self, kind: TrackKind) {
+        self.run(&["cycle", kind.property()]);
+    }
+
+    pub fn add_subtitle(&self, path: &Path) {
+        self.run(&["sub-add", &path.to_string_lossy(), "select"]);
+    }
+
+    pub fn adjust_sub_delay(&mut self, delta: f64) {
+        let delay = ((self.state.sub_delay + delta) * 10.0).round() / 10.0;
+        if let Err(err) = self.mpv.set_property_double("sub-delay", delay) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.sub_delay = delay;
+    }
+
+    pub fn set_sub_delay(&mut self, delay: f64) {
+        self.adjust_sub_delay(delay - self.state.sub_delay);
+    }
+
+    /// Shifts audio relative to video; positive delays the audio.
+    pub fn adjust_audio_delay(&mut self, delta: f64) {
+        let delay = ((self.state.audio_delay + delta) * 20.0).round() / 20.0;
+        if let Err(err) = self.mpv.set_property_double("audio-delay", delay) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.audio_delay = delay;
+    }
+
+    pub fn set_audio_delay(&mut self, delay: f64) {
+        self.adjust_audio_delay(delay - self.state.audio_delay);
+    }
+
+    /// Subtitle size multiplier, kept between 0.5× and 3×.
+    pub fn set_sub_scale(&mut self, scale: f64) {
+        // Round to 5% so stepping always lands on round sizes.
+        let scale = ((scale * 20.0).round() / 20.0).clamp(0.5, 3.0);
+        if let Err(err) = self.mpv.set_property_double("sub-scale", scale) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.sub_scale = scale;
+    }
+
+    /// Distance of subtitles from the bottom, in mpv's 720-line units.
+    pub fn set_sub_margin(&mut self, margin: f64) {
+        let margin = margin.round();
+        if self.sub_margin == Some(margin) {
+            return;
+        }
+        self.sub_margin = Some(margin);
+        if let Err(err) = self.mpv.set_property_string("sub-margin-y", &margin.to_string()) {
+            eprintln!("inari: {err:#}");
+        }
+    }
+
+    /// Applies options from the settings while running. Language and
+    /// auto-load preferences take effect from the next file.
+    pub fn apply_options(&mut self, options: &[(&'static str, String)]) {
+        for (name, value) in options {
+            if let Err(err) = self.mpv.set_property_string(name, value) {
+                eprintln!("inari: {err:#}");
+            }
+            if *name == "sub-scale"
+                && let Ok(scale) = value.parse()
+            {
+                self.state.sub_scale = scale;
+            }
+        }
+    }
+
+    pub fn toggle_loop(&mut self) {
+        let looping = !self.state.looping;
+        let value = if looping { "inf" } else { "no" };
+        if let Err(err) = self.mpv.set_property_string("loop-file", value) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.looping = looping;
+    }
+
+    /// Mirrors the video with a labelled filter, so toggling it again
+    /// removes exactly that filter and leaves any others alone.
+    pub fn toggle_flip(&mut self) {
+        self.run(&["vf", "toggle", "@inari-hflip:hflip"]);
+        self.state.flipped = !self.state.flipped;
+    }
+
+    /// Sets the speed in 0.05 steps, the granularity of the speed slider.
+    pub fn nudge_speed(&mut self, delta: f64) {
+        let speed = ((self.state.speed + delta) * 20.0).round() / 20.0;
+        self.set_speed(speed.clamp(SPEED_SLIDER_MIN, 4.0));
+    }
+
+    pub fn toggle_sub_visibility(&mut self) {
+        let visible = !self.state.sub_visible;
+        if let Err(err) = self.mpv.set_property_flag("sub-visibility", visible) {
+            eprintln!("inari: {err:#}");
+        }
+        self.state.sub_visible = visible;
+    }
+
+    pub fn playlist_play(&self, index: usize) {
+        self.run(&["playlist-play-index", &index.to_string()]);
+    }
+
+    pub fn playlist_remove(&self, index: usize) {
+        self.run(&["playlist-remove", &index.to_string()]);
+    }
+
+    pub fn playlist_next(&self) {
+        self.run(&["playlist-next"]);
+    }
+
+    pub fn playlist_prev(&self) {
+        self.run(&["playlist-prev"]);
+    }
+
+    pub fn screenshot(&self) {
+        self.run(&["screenshot", "subtitles"]);
+    }
+}
+
+/// Formats seconds as `m:ss` or `h:mm:ss`.
+pub fn format_time(seconds: f64) -> String {
+    let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// The lavfi filter that turns a picture rotated by `degrees` (clockwise)
+/// upright; `None` for no rotation or angles that aren't right angles.
+fn rotation_filter(degrees: i64) -> Option<&'static str> {
+    match degrees {
+        90 => Some("transpose=clock"),
+        180 => Some("hflip,vflip"),
+        270 => Some("transpose=cclock"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_filters_cover_right_angles() {
+        assert_eq!(rotation_filter(90), Some("transpose=clock"));
+        assert_eq!(rotation_filter(180), Some("hflip,vflip"));
+        assert_eq!(rotation_filter(270), Some("transpose=cclock"));
+        assert_eq!(rotation_filter(0), None);
+        assert_eq!(rotation_filter(45), None);
+    }
+
+    #[test]
+    fn formats_time() {
+        assert_eq!(format_time(0.0), "0:00");
+        assert_eq!(format_time(65.9), "1:05");
+        assert_eq!(format_time(3725.0), "1:02:05");
+        assert_eq!(format_time(f64::NAN), "0:00");
+        assert_eq!(format_time(-3.0), "0:00");
+    }
+
+    #[test]
+    fn track_label_prefers_language_then_title() {
+        let track = Track {
+            id: 2,
+            kind: TrackKind::Audio,
+            title: Some("Commentary".into()),
+            lang: Some("eng".into()),
+            codec: Some("aac".into()),
+            channels: Some(6),
+            sample_rate: Some(48000),
+            rotation: None,
+            default: true,
+            selected: false,
+            external: false,
+        };
+        assert_eq!(track.label(), "English · Commentary");
+        assert_eq!(track.details(), "AAC · 5.1 · 48 kHz");
+    }
+
+    #[test]
+    fn track_details_format_fractional_rates() {
+        let track = Track {
+            id: 1,
+            kind: TrackKind::Audio,
+            title: None,
+            lang: None,
+            codec: Some("eac3".into()),
+            channels: Some(2),
+            sample_rate: Some(44100),
+            rotation: None,
+            default: false,
+            selected: true,
+            external: false,
+        };
+        assert_eq!(track.details(), "E-AC-3 · Stereo · 44.1 kHz");
+    }
+
+    #[test]
+    fn track_label_falls_back_to_id() {
+        let track = Track {
+            id: 3,
+            kind: TrackKind::Subtitle,
+            title: None,
+            lang: None,
+            codec: None,
+            channels: None,
+            sample_rate: None,
+            rotation: None,
+            default: false,
+            selected: false,
+            external: true,
+        };
+        assert_eq!(track.label(), "Track 3");
+        assert_eq!(track.details(), "External");
+    }
+
+    #[test]
+    fn sub_margin_clears_overlay() {
+        // 16:9 video filling a 16:9 window: the overlay covers it directly.
+        let margin = sub_margin_for_overlay((1280.0, 720.0), 16.0 / 9.0, 120.0);
+        assert!((margin - (DEFAULT_SUB_MARGIN + 120.0)).abs() < 1e-3);
+        // Wide letterboxing below the video leaves no overlap.
+        let margin = sub_margin_for_overlay((1280.0, 1000.0), 16.0 / 9.0, 120.0);
+        assert!((margin - DEFAULT_SUB_MARGIN).abs() < 1e-3);
+    }
+
+    #[test]
+    fn progress_handles_missing_duration() {
+        let mut state = PlayerState::default();
+        assert_eq!(state.progress(), 0.0);
+        state.position = Some(30.0);
+        state.duration = Some(120.0);
+        assert!((state.progress() - 0.25).abs() < 1e-6);
+    }
+}

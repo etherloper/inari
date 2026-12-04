@@ -1,0 +1,98 @@
+//! Icons compiled into the binary and served to GPUI's `svg()` element.
+
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{AssetSource, SharedString};
+
+/// Declares the `Icon` enum and embeds `assets/icons/<file>.svg` for each
+/// variant, so a typo is a compile error rather than a blank button.
+macro_rules! icons {
+    ($($variant:ident => $file:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Icon {
+            $($variant),*
+        }
+
+        impl Icon {
+            #[cfg(test)]
+            const ALL: &[Icon] = &[$(Icon::$variant),*];
+
+            pub fn path(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => concat!("icons/", $file, ".svg")),*
+                }
+            }
+        }
+
+        static ICONS: &[(&str, &[u8])] = &[
+            $((concat!("icons/", $file, ".svg"), include_bytes!(concat!("../assets/icons/", $file, ".svg")))),*
+        ];
+    };
+}
+
+icons! {
+    Alert => "alert",
+    Camera => "camera",
+    Check => "check",
+    ChevronLeft => "chevron-left",
+    ChevronRight => "chevron-right",
+    Close => "close",
+    Film => "film",
+    Flip => "flip",
+    Forward => "forward",
+    Fullscreen => "fullscreen",
+    FullscreenExit => "fullscreen-exit",
+    Headphones => "headphones",
+    Info => "info",
+    Keyboard => "keyboard",
+    Minus => "minus",
+    Mouse => "mouse",
+    Music => "music",
+    Pause => "pause",
+    Play => "play",
+    Playlist => "playlist",
+    Plus => "plus",
+    Repeat => "repeat",
+    Reset => "reset",
+    Rewind => "rewind",
+    Settings => "settings",
+    SkipNext => "skip-next",
+    SkipPrev => "skip-prev",
+    Speed => "speed",
+    Subtitles => "subtitles",
+    Tracks => "tracks",
+    Volume => "volume",
+    VolumeLow => "volume-low",
+    VolumeMute => "volume-mute",
+}
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(ICONS
+            .iter()
+            .filter(|(name, _)| name.starts_with(path))
+            .map(|(name, _)| SharedString::from(*name))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_is_embedded_and_valid_svg() {
+        for icon in Icon::ALL {
+            let bytes = Assets.load(icon.path()).unwrap().expect("embedded");
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.trim_start().starts_with("<svg"), "{} is not an SVG", icon.path());
+        }
+    }
+}

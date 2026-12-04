@@ -1,0 +1,18 @@
+[package]
+name = "inari"
+version = "0.1.0"
+edition = "2024"
+# Set to the GitHub repo once it's published; the About tab's update check
+# reads releases from it.
+# repository = "https://github.com/OWNER/inari"
+
+[dependencies]
+anyhow = "1.0.105"
+futures = "0.3"
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false }
+libloading = "0.9.1"
+smallvec = "1.16.6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
