@@ -6,7 +6,8 @@
     Produces dist/inari-<version>-windows-x64.zip containing a folder with
     inari.exe, libmpv-2.dll and the README, ready to attach to a GitHub
     release. The version comes from Cargo.toml. libmpv must already be in
-    vendor/mpv/ (see the README for where to get it).
+    vendor/mpv/: get it from mpv-dev-x86_64-*.7z at
+    https://github.com/shinchiro/mpv-winbuild-cmake/releases
 
 .PARAMETER SkipBuild
     Package the existing target/release/inari.exe without rebuilding.
@@ -26,7 +27,7 @@ try {
 
     $dll = 'vendor/mpv/libmpv-2.dll'
     if (-not (Test-Path $dll)) {
-        throw "$dll is missing. Download mpv-dev-x86_64-*.7z (see README) and put the DLL there."
+        throw "$dll is missing. Get it from mpv-dev-x86_64-*.7z at https://github.com/shinchiro/mpv-winbuild-cmake/releases and put it there."
     }
 
     if (-not $SkipBuild) {

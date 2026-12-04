@@ -1,4 +1,5 @@
 /target
-# Platform libmpv builds are large binaries; see README for where to get them.
+# libmpv builds are large binaries. Windows: libmpv-2.dll from mpv-dev-x86_64-*.7z at
+# https://github.com/shinchiro/mpv-winbuild-cmake/releases
 /vendor/mpv/
 /dist
