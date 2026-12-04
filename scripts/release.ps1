@@ -1,23 +1,54 @@
 <#
 .SYNOPSIS
-    Builds a release of Inari and zips it with libmpv for distribution.
+    Builds a release of Inari: a Windows installer and a portable zip.
 
 .DESCRIPTION
-    Produces dist/inari-<version>-windows-x64.zip containing a folder with
-    inari.exe, libmpv-2.dll and the README, ready to attach to a GitHub
-    release. The version comes from Cargo.toml. libmpv must already be in
-    vendor/mpv/: get it from mpv-dev-x86_64-*.7z at
+    Produces, in dist/:
+      inari-<version>-windows-x64-setup.exe  installer (installer/inari.iss)
+      inari-<version>-windows-x64.zip        portable: a folder with inari.exe,
+                                             libmpv-2.dll, LICENSE and README
+    ready to attach to a GitHub release, and prints their SHA-256 hashes.
+
+    The version comes from Cargo.toml. libmpv must already be in vendor/mpv/:
+    get it from mpv-dev-x86_64-*.7z at
     https://github.com/shinchiro/mpv-winbuild-cmake/releases
+    The installer needs Inno Setup 6.3 or later (https://jrsoftware.org/isinfo.php).
 
 .PARAMETER SkipBuild
     Package the existing target/release/inari.exe without rebuilding.
 
+.PARAMETER NoInstaller
+    Only make the portable zip.
+
 .EXAMPLE
     ./scripts/release.ps1
 #>
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [switch]$NoInstaller)
 
 $ErrorActionPreference = 'Stop'
+
+# The newest Inno Setup compiler, found through its uninstall registration.
+function Find-Iscc {
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    Get-ItemProperty $keys -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Inno Setup*' -and $_.InstallLocation } |
+        Sort-Object { [version]($_.DisplayVersion -replace '[^\d.].*$', '') } -Descending |
+        ForEach-Object { Join-Path $_.InstallLocation 'ISCC.exe' } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+}
+
+function Show-Artifact([string]$path) {
+    $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
+    $size = '{0:N1} MB' -f ((Get-Item $path).Length / 1MB)
+    Write-Host "Packaged $path ($size)"
+    Write-Host "  SHA-256: $hash"
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
@@ -28,6 +59,13 @@ try {
     $dll = 'vendor/mpv/libmpv-2.dll'
     if (-not (Test-Path $dll)) {
         throw "$dll is missing. Get it from mpv-dev-x86_64-*.7z at https://github.com/shinchiro/mpv-winbuild-cmake/releases and put it there."
+    }
+    $iscc = $null
+    if (-not $NoInstaller) {
+        $iscc = Find-Iscc
+        if (-not $iscc) {
+            throw 'Inno Setup not found. Install it (https://jrsoftware.org/isinfo.php) or pass -NoInstaller.'
+        }
     }
 
     if (-not $SkipBuild) {
@@ -42,23 +80,28 @@ try {
     if (-not (Test-Path $exe)) { throw "$exe not found; run without -SkipBuild." }
 
     $name = "inari-$version-windows-x64"
+    New-Item -ItemType Directory -Force 'dist' | Out-Null
+
+    if ($iscc) {
+        $setup = Join-Path 'dist' "$name-setup.exe"
+        if (Test-Path $setup) { Remove-Item -Force $setup }
+        $ErrorActionPreference = 'Continue'
+        & $iscc /Q "/DAppVersion=$version" 'installer\inari.iss'
+        $ErrorActionPreference = 'Stop'
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit $LASTEXITCODE)." }
+        Show-Artifact $setup
+    }
+
     $stage = Join-Path 'dist' $name
     $zip = Join-Path 'dist' "$name.zip"
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     if (Test-Path $zip) { Remove-Item -Force $zip }
     New-Item -ItemType Directory -Force $stage | Out-Null
-
-    Copy-Item $exe, $dll, 'README.md' -Destination $stage
-    if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' -Destination $stage }
-
+    Copy-Item $exe, $dll, 'LICENSE', 'README.md' -Destination $stage
     # Zipping the folder (not its contents) so it extracts into one directory.
     Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
     Remove-Item -Recurse -Force $stage
-
-    $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-    $size = '{0:N1} MB' -f ((Get-Item $zip).Length / 1MB)
-    Write-Host "Packaged $zip ($size)"
-    Write-Host "SHA-256: $hash"
+    Show-Artifact $zip
 }
 finally {
     Pop-Location
