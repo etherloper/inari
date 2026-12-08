@@ -3,13 +3,13 @@
 //! in grouped cards. Changes apply immediately and are saved as they're made.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BorrowAppContext as _, Context, ElementId,
     FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, ease_out_quint, img, prelude::FluentBuilder,
-    px,
+    px, rgba,
 };
 
 use super::panels::{Listener, stepper, switch};
@@ -119,7 +119,7 @@ impl PlayerView {
             Category::Subtitles => subtitles(&settings),
             Category::Controls => controls(&settings),
             Category::Keyboard => keyboard(),
-            Category::About => self.about(cx),
+            Category::About => self.about(window, cx),
         };
         div()
             .id("preferences-pane")
@@ -647,6 +647,8 @@ impl PlayerView {
         use futures::FutureExt as _;
 
         let progress = Arc::new(Progress { received: 0.into(), total: installer.size });
+        self.download_started = Some(Instant::now());
+        self.download_fill.set((0.0, Instant::now()));
         self.update_status = UpdateStatus::Downloading { version, progress: progress.clone() };
         cx.notify();
         self.update_task = Some(cx.spawn(async move |this, cx| {
@@ -680,157 +682,465 @@ impl PlayerView {
         }));
     }
 
-    fn about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn about(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let repo = update::github_repo();
-        let header = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .pt_2()
-            .pb_1()
-            .child(img(app_icon()).size(px(72.)).mb_2())
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Inari"))
-            .child(div().text_sm().text_color(theme::text_muted()).child("The modern video player"))
-            .child(
-                div()
-                    .mt_1()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(format!("Version {}", update::VERSION)),
-            )
-            .into_any_element();
+        let mut sections = vec![about_header(), self.update_card(window, cx)];
+        if let Some(repo) = repo {
+            sections.push(about_links(repo));
+        }
+        sections
+    }
 
-        let (description, action): (SharedString, Option<(&'static str, Listener)>) =
+    /// The software update card: what's happening, with whatever it offers
+    /// on the right, and while downloading, a progress bar under it.
+    fn update_card(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let repo = update::github_repo();
+        let check = |label: &'static str, this: &Self, cx: &mut Context<Self>| {
+            Some(text_button("update-check", label, this.check_listener(cx)).into_any_element())
+        };
+        let (badge, title, detail, control): (Badge, SharedString, SharedString, _) =
             match &self.update_status {
-                UpdateStatus::Idle if repo.is_none() => {
-                    ("Update checks start once Inari is published on GitHub.".into(), None)
-                }
+                UpdateStatus::Idle | UpdateStatus::NotPublished if repo.is_none() => (
+                    Badge::Idle,
+                    "Updates".into(),
+                    "Update checks start once Inari is published on GitHub.".into(),
+                    None,
+                ),
                 UpdateStatus::Idle => (
+                    Badge::Idle,
+                    "Updates".into(),
                     "See whether a newer version is out.".into(),
-                    Some(("Check now", self.check_listener(cx))),
+                    check("Check now", self, cx),
                 ),
-                UpdateStatus::Checking => ("Checking…".into(), None),
+                UpdateStatus::Checking => (
+                    Badge::Checking,
+                    "Checking for updates…".into(),
+                    "Asking GitHub for the latest release.".into(),
+                    None,
+                ),
                 UpdateStatus::UpToDate => (
-                    format!("You're on the latest version ({}).", update::VERSION).into(),
-                    Some(("Check again", self.check_listener(cx))),
+                    Badge::UpToDate,
+                    "You're up to date".into(),
+                    format!("Inari {} is the latest version.", update::VERSION).into(),
+                    check("Check again", self, cx),
                 ),
-                UpdateStatus::Available { version, installer: Some(installer) } => {
-                    let description = format!(
-                        "Version {version} is available ({:.1} MB).",
-                        installer.size as f64 / 1_048_576.0
-                    );
-                    let (version, installer) = (version.clone(), installer.clone());
-                    let install: Listener = Box::new(cx.listener(move |this, _, _, cx| {
-                        this.start_update(version.clone(), installer.clone(), cx);
-                    }));
-                    (description.into(), Some(("Update", install)))
-                }
-                UpdateStatus::Available { version, installer: None } => (
-                    format!("Version {version} is available.").into(),
-                    repo.map(|repo| {
-                        let page = update::releases_page(repo);
-                        let open: Listener = Box::new(move |_, _, cx| cx.open_url(&page));
-                        ("Download", open)
-                    }),
-                ),
-                UpdateStatus::Downloading { version, progress } => {
-                    let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+                UpdateStatus::Available { version, installer } => {
+                    let detail = match installer {
+                        Some(installer) => format!(
+                            "You have {} · {} download",
+                            update::VERSION,
+                            megabytes(installer.size)
+                        ),
+                        None => format!("You have {}.", update::VERSION),
+                    };
+                    let control = match (installer, repo) {
+                        (Some(installer), _) => {
+                            let (version, installer) = (version.clone(), installer.clone());
+                            Some(
+                                primary_button(
+                                    "update-install",
+                                    Icon::Download,
+                                    "Update",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_update(version.clone(), installer.clone(), cx);
+                                    }),
+                                )
+                                .into_any_element(),
+                            )
+                        }
+                        (None, Some(repo)) => {
+                            let page = update::releases_page(repo);
+                            Some(
+                                primary_button("update-page", Icon::Download, "Download", {
+                                    move |_, _, cx: &mut App| cx.open_url(&page)
+                                })
+                                .into_any_element(),
+                            )
+                        }
+                        (None, None) => None,
+                    };
                     (
-                        format!(
-                            "Downloading version {version}… {:.1} of {:.1} MB",
-                            mb(progress.received()),
-                            mb(progress.total)
-                        )
-                        .into(),
-                        None,
+                        Badge::Available,
+                        format!("Version {version} is available").into(),
+                        detail.into(),
+                        control,
                     )
                 }
-                UpdateStatus::Installing => {
-                    ("Starting the installer. Inari reopens when it's done.".into(), None)
+                UpdateStatus::Downloading { version, progress } => {
+                    let fraction = self.glide_download(progress.fraction(), window);
+                    (
+                        Badge::Downloading(fraction),
+                        format!("Downloading version {version}").into(),
+                        "Inari closes, updates and reopens when it's done.".into(),
+                        Some(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{}%", (fraction * 100.0).round()))
+                                .into_any_element(),
+                        ),
+                    )
                 }
-                UpdateStatus::NoReleases => (
-                    "No releases have been published yet.".into(),
-                    Some(("Check again", self.check_listener(cx))),
+                UpdateStatus::Installing => (
+                    Badge::Installing,
+                    "Installing the update".into(),
+                    "Inari reopens when it's done.".into(),
+                    None,
                 ),
-                UpdateStatus::NotPublished => {
-                    ("Update checks start once Inari is published on GitHub.".into(), None)
-                }
+                UpdateStatus::NoReleases => (
+                    Badge::Idle,
+                    "No releases yet".into(),
+                    "Nothing has been published on GitHub so far.".into(),
+                    check("Check again", self, cx),
+                ),
+                UpdateStatus::NotPublished => (
+                    Badge::Idle,
+                    "Updates".into(),
+                    "Update checks start once Inari is published on GitHub.".into(),
+                    None,
+                ),
                 UpdateStatus::Failed(err) => (
-                    format!("Couldn't check: {err}").into(),
-                    Some(("Try again", self.check_listener(cx))),
+                    Badge::Failed,
+                    "Something went wrong".into(),
+                    err.clone().into(),
+                    check("Try again", self, cx),
                 ),
             };
-        let update_row = div()
+        let available = matches!(self.update_status, UpdateStatus::Available { .. });
+
+        let status = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_4()
-            .px_3()
-            .py(px(10.))
+            .gap_3()
+            .child(badge.render())
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .min_w_0()
-                    .child(div().text_sm().child("Software update"))
-                    .child(div().text_xs().text_color(theme::text_muted()).child(description))
-                    .children(self.download_bar()),
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            // A new version reads as good news.
+                            .when(available, |el| el.text_color(theme::success()))
+                            .child(title),
+                    )
+                    .child(div().text_xs().text_color(theme::text_muted()).child(detail)),
             )
-            .children(action.map(|(label, on_click)| {
-                let available = matches!(self.update_status, UpdateStatus::Available { .. });
-                div()
-                    .id("update-action")
-                    .flex_none()
-                    .px_3()
-                    .py(px(5.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    // The download is the one thing worth drawing the eye to.
-                    .when(available, |el| {
-                        el.bg(theme::active())
-                            .text_color(theme::on_active())
-                            .hover(|s| s.opacity(0.85))
-                    })
-                    .when(!available, |el| el.bg(theme::hover()).hover(|s| s.bg(theme::pressed())))
-                    .child(label)
-                    .on_click(on_click)
-            }))
-            .into_any_element();
+            .children(control);
 
-        let mut rows = vec![update_row];
-        if let Some(repo) = repo {
-            let page = update::source_page(repo);
-            rows.push(row(
-                "Source code",
-                "Inari on GitHub.",
-                text_button("source", "Open", move |_, _, cx| cx.open_url(&page)),
-            ));
-        }
-        vec![header, group("Updates", rows)]
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(px(12.))
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::panel_border())
+            .child(status)
+            .children(self.download_progress(window))
+            .into_any_element()
     }
 
-    /// A thin bar under the description while an update downloads.
-    fn download_bar(&self) -> Option<impl IntoElement> {
+    /// While an update downloads: a bar that glides as data arrives, the
+    /// amount so far and, once it can tell, the speed and time left.
+    fn download_progress(&self, window: &Window) -> Option<AnyElement> {
         let UpdateStatus::Downloading { progress, .. } = &self.update_status else {
             return None;
         };
-        let fraction = if progress.total > 0 {
-            (progress.received() as f32 / progress.total as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let fraction = self.glide_download(progress.fraction(), window);
+        let received = progress.received();
+        let elapsed = self.download_started.map_or(0.0, |at| at.elapsed().as_secs_f64());
+        // An average over the whole download: steadier than the last chunk.
+        let rate = if elapsed > 1.0 { received as f64 / elapsed } else { 0.0 };
+        let pace = (rate > 0.0).then(|| {
+            let left = progress.total.saturating_sub(received) as f64 / rate;
+            format!("{}/s · {}", megabytes(rate as u64), time_left(left))
+        });
         Some(
-            div().mt_1().w(px(220.)).h(px(4.)).rounded_full().bg(theme::track()).child(
-                div().h_full().w(gpui::relative(fraction)).rounded_full().bg(theme::active()),
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().h(px(6.)).w_full().rounded_full().bg(rgba(0xffffff26)).child(
+                    div().h_full().w(gpui::relative(fraction)).rounded_full().bg(theme::active()),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!("{} of {}", megabytes(received), megabytes(progress.total)))
+                        .children(pace),
+                )
+                .into_any_element(),
         )
+    }
+
+    /// The download as drawn: it eases toward the real amount every frame,
+    /// so the bar glides instead of jumping each time a chunk arrives.
+    fn glide_download(&self, target: f32, window: &Window) -> f32 {
+        let (shown, at) = self.download_fill.get();
+        // Called more than once a frame; only move on once per frame.
+        if at.elapsed() < Duration::from_millis(4) {
+            return shown;
+        }
+        let dt = at.elapsed().as_secs_f32().min(0.1);
+        let next = if target < shown {
+            target
+        } else {
+            shown + (target - shown) * (1.0 - (-dt / FILL_EASE_SECS).exp())
+        };
+        self.download_fill.set((next, Instant::now()));
+        if (target - next).abs() > 0.001 {
+            window.request_animation_frame();
+        }
+        next
     }
 
     fn check_listener(&self, cx: &mut Context<Self>) -> Listener {
         Box::new(cx.listener(|this, _, _, cx| this.check_for_updates(cx)))
+    }
+}
+
+/// Time constant of the download bar's easing, in seconds.
+const FILL_EASE_SECS: f32 = 0.15;
+
+/// The round mark at the start of the update card, showing its state.
+#[derive(Clone, Copy)]
+enum Badge {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    /// With how much has arrived, drawn as a ring filling around the arrow.
+    Downloading(f32),
+    Installing,
+    Failed,
+}
+
+impl Badge {
+    fn render(self) -> AnyElement {
+        const SIZE: f32 = 36.0;
+        let glyph = |glyph: Icon, color: gpui::Rgba| {
+            gpui::svg().path(glyph.path()).size(px(18.)).flex_none().text_color(color)
+        };
+        let circle = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(SIZE))
+            .rounded_full();
+        match self {
+            Badge::Idle => circle.bg(theme::hover()).child(glyph(Icon::Refresh, theme::text())),
+            Badge::Checking => {
+                circle.bg(theme::hover()).child(glyph(Icon::Refresh, theme::text()).with_animation(
+                    "update-spin",
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |svg, delta| {
+                        svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                            delta,
+                        )))
+                    },
+                ))
+            }
+            Badge::UpToDate => circle.bg(theme::hover()).child(glyph(Icon::Check, theme::text())),
+            Badge::Available => {
+                circle.bg(theme::success_wash()).child(glyph(Icon::Download, theme::success()))
+            }
+            Badge::Downloading(fraction) => circle
+                .child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            let radius = bounds.size.width / px(1.) / 2.0 - 1.5;
+                            let center = bounds.center();
+                            if let Some(track) = arc(center, radius, 1.0) {
+                                window.paint_path(track, rgba(0xffffff26));
+                            }
+                            if let Some(done) = arc(center, radius, fraction) {
+                                window.paint_path(done, theme::active());
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(glyph(Icon::Download, theme::text())),
+            Badge::Installing => {
+                circle.bg(theme::hover()).child(glyph(Icon::Restart, theme::text()))
+            }
+            Badge::Failed => {
+                circle.bg(theme::danger_wash()).child(glyph(Icon::Alert, theme::danger()))
+            }
+        }
+        .into_any_element()
+    }
+}
+
+/// A clockwise arc from the top of a circle, covering `fraction` of it.
+fn arc(
+    center: gpui::Point<gpui::Pixels>,
+    radius: f32,
+    fraction: f32,
+) -> Option<gpui::Path<gpui::Pixels>> {
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction <= 0.001 {
+        return None;
+    }
+    let steps = ((fraction * 72.0).ceil() as usize).max(2);
+    let mut path = gpui::PathBuilder::stroke(px(2.5));
+    for i in 0..=steps {
+        let angle = -std::f32::consts::FRAC_PI_2
+            + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+        let point =
+            gpui::point(center.x + px(radius * angle.cos()), center.y + px(radius * angle.sin()));
+        if i == 0 {
+            path.move_to(point);
+        } else {
+            path.line_to(point);
+        }
+    }
+    path.build().ok()
+}
+
+/// The app, its version and what it is, at the top of the About tab.
+fn about_header() -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .p_4()
+        .rounded(px(12.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::panel_border())
+        .child(img(app_icon()).size(px(56.)).flex_none())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(theme::FONT_DISPLAY)
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Inari"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_muted())
+                                .child(format!("v{}", update::VERSION)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("The modern video player."),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Links to the project, and the small print.
+fn about_links(repo: &str) -> AnyElement {
+    let chip = |id: &'static str, label: &'static str, url: String| {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(theme::panel_border())
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text_muted())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+            .child(label)
+            .on_click(move |_, _, cx| cx.open_url(&url))
+    };
+    let source = update::source_page(repo);
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .px_1()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(chip("about-github", "GitHub", source.clone()))
+                .child(chip("about-releases", "Release notes", update::releases_page(repo)))
+                .child(chip("about-issues", "Report a problem", format!("{source}/issues"))),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("GPL-3.0 License · © 2026 etherloper"),
+        )
+        .into_any_element()
+}
+
+/// The one button worth drawing the eye to: solid white, with an icon.
+fn primary_button(
+    id: &'static str,
+    glyph: Icon,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .h(px(30.))
+        .px_3()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(theme::active())
+        .text_color(theme::on_active())
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(|s| s.opacity(0.85))
+        .child(gpui::svg().path(glyph.path()).size(px(14.)).text_color(theme::on_active()))
+        .child(label)
+        .on_click(on_click)
+}
+
+/// "12.3 MB"
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+/// "8 s left", "3 min left"
+fn time_left(seconds: f64) -> String {
+    let seconds = seconds.ceil().max(1.0) as u64;
+    if seconds < 60 {
+        format!("{seconds} s left")
+    } else {
+        format!("{} min left", seconds.div_ceil(60))
     }
 }

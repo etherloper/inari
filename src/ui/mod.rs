@@ -113,8 +113,10 @@ fn hide_controls_after(cx: &App) -> Duration {
     Duration::from_secs(u64::from(cx.global::<Settings>().hide_controls_after))
 }
 /// How long the control dock takes to fade in and out.
-const CONTROLS_FADE_IN: Duration = Duration::from_millis(120);
-const CONTROLS_FADE_OUT: Duration = Duration::from_millis(220);
+/// The controls fade in and out slowly while the pointer is over the
+/// window, and get out of the way quickly when it leaves.
+const CONTROLS_FADE: Duration = Duration::from_millis(480);
+const CONTROLS_LEAVE_FADE: Duration = Duration::from_millis(140);
 /// How long to gather mpv events before redrawing, when mpv draws the video.
 const EVENT_BATCH: Duration = Duration::from_millis(50);
 /// The black cover over the video stays a moment after mpv's output comes
@@ -171,6 +173,11 @@ pub struct PlayerView {
     /// the welcome screen.
     opening: bool,
     opening_task: Option<Task<()>>,
+    /// The window's size when the player last went empty, and the size the
+    /// user has since given the empty window. Only the latter is remembered
+    /// for next time, so sizing the window to a video doesn't stick.
+    empty_since: Option<gpui::WindowBounds>,
+    empty_bounds: Option<gpui::WindowBounds>,
     focus: FocusHandle,
     startup_error: Option<SharedString>,
     frame: Option<Arc<RenderImage>>,
@@ -200,6 +207,8 @@ pub struct PlayerView {
     /// Set once a fade-out has finished, so the dock can leave the tree.
     controls_faded_out: bool,
     controls_fade_task: Option<Task<()>>,
+    /// How long the current fade of the controls takes.
+    controls_fade: Duration,
     drag: Option<Drag>,
     seek_preview: Option<f32>,
     seek_hover: Option<f32>,
@@ -212,8 +221,14 @@ pub struct PlayerView {
     prefs_category: prefs::Category,
     /// Bumped each time the Settings pane opens, replaying its slide-in.
     prefs_opened: u64,
+    /// Bumped each time the settings menu opens, replaying its rise.
+    menu_opened: u64,
     update_status: crate::update::UpdateStatus,
     update_task: Option<Task<()>>,
+    /// When the update download began, for its speed, and how far its bar
+    /// is drawn (see `glide_download`).
+    download_started: Option<Instant>,
+    download_fill: Cell<(f32, Instant)>,
     osd: Option<Osd>,
     osd_phase: OsdPhase,
     /// Bumped whenever the OSD starts fading in or out, restarting the animation.
@@ -317,6 +332,8 @@ impl PlayerView {
             video_ready_at: None,
             opening: false,
             opening_task: None,
+            empty_since: None,
+            empty_bounds: None,
             focus,
             startup_error,
             frame: None,
@@ -334,6 +351,7 @@ impl PlayerView {
             controls_generation: 0,
             controls_faded_out: false,
             controls_fade_task: None,
+            controls_fade: CONTROLS_FADE,
             drag: None,
             seek_preview: None,
             seek_hover: None,
@@ -345,8 +363,11 @@ impl PlayerView {
             settings_page: SettingsPage::Main,
             prefs_category: prefs::Category::General,
             prefs_opened: 0,
+            menu_opened: 0,
             update_status: crate::update::UpdateStatus::Idle,
             update_task: None,
+            download_started: None,
+            download_fill: Cell::new((0.0, Instant::now())),
             osd: None,
             osd_phase: OsdPhase::Entering,
             osd_generation: 0,
@@ -405,6 +426,27 @@ impl PlayerView {
         let image = Arc::new(RenderImage::new(smallvec![image::Frame::new(buffer)]));
         if let Some(old) = self.frame.replace(image) {
             self.retired.push(old);
+        }
+    }
+
+    /// Notes the window's size while the player is empty (see `empty_bounds`).
+    fn track_empty_size(&mut self, empty: bool, window: &Window) {
+        if !empty {
+            self.empty_since = None;
+            return;
+        }
+        if window.is_fullscreen() {
+            return;
+        }
+        let shape = |b: gpui::WindowBounds| {
+            (b.get_bounds().size, matches!(b, gpui::WindowBounds::Maximized(_)))
+        };
+        let bounds = window.window_bounds();
+        match self.empty_since {
+            None => self.empty_since = Some(bounds),
+            // Moving the window isn't resizing it.
+            Some(since) if shape(since) != shape(bounds) => self.empty_bounds = Some(bounds),
+            Some(_) => {}
         }
     }
 
@@ -671,6 +713,15 @@ impl PlayerView {
         self.flash_play_state(glyph, cx);
     }
 
+    /// Plays or pauses from the on-screen button, which already shows what
+    /// it does, so without the flash the shortcut gets.
+    fn toggle_pause_quietly(&mut self, cx: &mut Context<Self>) {
+        self.with_player(cx, |p| {
+            p.toggle_pause();
+            None
+        });
+    }
+
     fn seek_by(&mut self, seconds: f64, cx: &mut Context<Self>) {
         self.with_player(cx, |p| {
             p.seek_relative(seconds);
@@ -826,6 +877,9 @@ impl PlayerView {
         if self.panel == Panel::Tracks && self.settings_page == page {
             self.panel = Panel::None;
         } else {
+            if self.panel != Panel::Tracks {
+                self.menu_opened += 1;
+            }
             self.panel = Panel::Tracks;
             self.settings_page = page;
         }
@@ -838,6 +892,8 @@ impl PlayerView {
         self.settings_page = SettingsPage::Main;
         if self.panel == Panel::Preferences {
             self.prefs_opened += 1;
+        } else if self.panel == Panel::Tracks {
+            self.menu_opened += 1;
         }
         cx.notify();
     }
@@ -972,12 +1028,13 @@ fn snap_volume(volume: f64) -> f64 {
     ((volume / 5.0).round() * 5.0).clamp(0.0, crate::player::VOLUME_MAX)
 }
 
-/// Remembers the window's size for next time. In fullscreen or maximized,
-/// that's the size it returns to, so restoring it later lands somewhere sane.
-fn save_window_size(window: &Window) {
+/// Remembers the empty window's size for next time. In fullscreen or
+/// maximized, that's the size it returns to, so restoring it later lands
+/// somewhere sane.
+fn save_window_size(bounds: gpui::WindowBounds) {
     use gpui::WindowBounds;
 
-    let (bounds, maximized) = match window.window_bounds() {
+    let (bounds, maximized) = match bounds {
         WindowBounds::Windowed(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, false),
         WindowBounds::Maximized(bounds) => (bounds, true),
     };
@@ -1029,9 +1086,13 @@ pub fn open_window(initial_paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<
         |window, cx| {
             let view = cx.new(|cx| PlayerView::new(initial_paths, window, cx));
             let closing = view.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                save_window_size(window);
-                let _ = closing.update(cx, |view, _| view.shutdown());
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = closing.update(cx, |view, _| {
+                    if let Some(bounds) = view.empty_bounds {
+                        save_window_size(bounds);
+                    }
+                    view.shutdown();
+                });
                 // Closing the player quits the app.
                 cx.defer(|cx| cx.quit());
                 true

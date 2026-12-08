@@ -69,10 +69,10 @@ pub const FONT: &str = if cfg!(target_os = "windows") {
     "Noto Sans"
 };
 
-/// The playlist sidebar sits over video for long stretches, so it's nearly
-/// opaque to keep its text readable whatever is playing.
+/// The sidebars (playlist, Settings) sit over video for long stretches, so
+/// they're solid to keep their text readable whatever is playing.
 pub fn sidebar() -> Rgba {
-    rgba(0x161618f5)
+    rgb(0x161618)
 }
 
 /// Frosted glass for the dock's round buttons: a dark tint that mutes
@@ -100,4 +100,34 @@ pub fn glass_shadow() -> Vec<gpui::BoxShadow> {
         blur_radius: gpui::px(20.),
         spread_radius: gpui::px(0.),
     }]
+}
+
+/// Larger type, such as the title over the video: Windows 11's display cut
+/// of Segoe UI, drawn for big sizes.
+pub const FONT_DISPLAY: &str =
+    if cfg!(target_os = "windows") { "Segoe UI Variable Display" } else { FONT };
+
+/// The deep shadow under a menu floating over the video.
+pub fn menu_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: gpui::hsla(0., 0., 0., 0.6),
+        offset: gpui::point(gpui::px(0.), gpui::px(16.)),
+        blur_radius: gpui::px(34.),
+        spread_radius: gpui::px(0.),
+    }]
+}
+
+/// Good news, such as a new version: a soft green.
+pub fn success() -> Rgba {
+    rgb(0x4ade80)
+}
+
+/// A faint green behind a [`success`] glyph.
+pub fn success_wash() -> Rgba {
+    rgba(0x4ade8026)
+}
+
+/// A faint red behind a [`danger`] glyph.
+pub fn danger_wash() -> Rgba {
+    rgba(0xe5484d26)
 }

@@ -5,7 +5,7 @@ use gpui::{
     ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div,
-    ease_out_quint, img, prelude::FluentBuilder, px, svg,
+    ease_in_out, img, prelude::FluentBuilder, px, svg,
 };
 
 use super::{Panel, PlayerView, theme};
@@ -315,11 +315,18 @@ impl PlayerView {
             return;
         }
         self.controls_was_shown = shown;
+        // Leaving the window hides them quickly; otherwise they fade gently.
+        self.controls_fade = if !shown && !self.pointer_inside {
+            super::CONTROLS_LEAVE_FADE
+        } else {
+            super::CONTROLS_FADE
+        };
         self.controls_generation += 1;
         self.controls_faded_out = false;
+        let fade = self.controls_fade;
         self.controls_fade_task = (!shown).then(|| {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(super::CONTROLS_FADE_OUT).await;
+                cx.background_executor().timer(fade).await;
                 let _ = this.update(cx, |this, cx| {
                     this.controls_faded_out = true;
                     cx.notify();
@@ -410,6 +417,7 @@ impl Render for PlayerView {
         let shown = self.controls_shown();
         let state = self.player.as_ref().map(|p| p.state.clone());
         let idle = state.as_ref().is_none_or(|s| s.idle && s.playlist.is_empty());
+        self.track_empty_size(idle && !self.opening, window);
         self.track_controls_fade(shown, cx);
         let fading_out = !shown && !self.controls_faded_out;
 
@@ -498,14 +506,15 @@ impl Render for PlayerView {
         // The window buttons come and go with the controls, and stay while
         // nothing is playing or a menu is open.
         let sidebar = matches!(self.panel, Panel::Playlist | Panel::Preferences);
+        let controls_up = (shown || fading_out) && !idle && !self.opening;
         let title_bar = {
             let pinned = idle || self.panel != Panel::None;
             let fade = if pinned {
                 None
             } else if shown {
-                Some((0.0, 1.0, super::CONTROLS_FADE_IN))
+                Some((0.0, 1.0, self.controls_fade))
             } else {
-                Some((1.0, 0.0, super::CONTROLS_FADE_OUT))
+                Some((1.0, 0.0, self.controls_fade))
             };
             self.title_bar(window, pinned || shown || fading_out, fade, !idle && !sidebar, cx)
         };
@@ -519,22 +528,18 @@ impl Render for PlayerView {
 
         root.child(self.video_layer(Some(&state)))
             .when(idle && !self.opening, |el| el.child(self.welcome(cx)))
-            .children(self.render_osd())
-            .children(self.render_play_flash())
-            .children(self.render_hold_osd())
-            .when((shown || fading_out) && !idle && !self.opening, |el| {
+            .when(controls_up, |el| {
                 let generation = self.controls_generation;
-                let (duration, from, to) = if shown {
-                    (super::CONTROLS_FADE_IN, 0.0, 1.0)
-                } else {
-                    (super::CONTROLS_FADE_OUT, 1.0, 0.0)
-                };
-                el.child(self.bar_controls(&state, window, cx).with_animation(
+                let (from, to) = if shown { (0.0, 1.0) } else { (1.0, 0.0) };
+                el.child(self.controls_overlay(&state, window, cx).with_animation(
                     ElementId::NamedInteger("controls-fade".into(), generation),
-                    Animation::new(duration).with_easing(ease_out_quint()),
+                    Animation::new(self.controls_fade).with_easing(ease_in_out),
                     move |el, delta| el.opacity(from + (to - from) * delta),
                 ))
             })
+            .children(self.render_osd())
+            .children(self.render_play_flash())
+            .children(self.render_hold_osd())
             .when(self.panel == Panel::Tracks && !idle, |el| {
                 el.child(self.settings_panel(&state, window, cx))
             })

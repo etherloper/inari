@@ -13,9 +13,10 @@ use gpui::{
 };
 
 use super::view::icon;
-use super::{Drag, Osd, Panel, PlayerView, SettingsPage, theme};
+use super::{Drag, Panel, PlayerView, SettingsPage, theme};
 use crate::assets::Icon;
-use crate::player::{PlayerState, TrackKind, chapter_segments, format_time};
+use crate::player::{PlayerState, chapter_segments, format_time};
+use crate::settings::Settings;
 
 /// Distance from the window's bottom edge to the top of the dock (its
 /// button row, seek bar and times, with the gaps and padding around them),
@@ -24,15 +25,19 @@ pub(super) const DOCK_HEIGHT: f32 =
     BAR_BOTTOM + TIME_ROW_HEIGHT + BAR_GAP + BAR_SEEK_HEIGHT + BAR_GAP + TOP_ROW_HEIGHT;
 
 /// Side margin of the dock, shared by the menus that open above it.
-pub(super) const BAR_EDGE: f32 = 32.0;
-const BAR_BOTTOM: f32 = 18.0;
+pub(super) const BAR_EDGE: f32 = 56.0;
+const BAR_BOTTOM: f32 = 32.0;
+/// The play button in the middle of the picture, and the skip buttons beside it.
+const PLAY_BUTTON: f32 = 92.0;
+const SKIP_BUTTON: f32 = 64.0;
 const BAR_GAP: f32 = 8.0;
 const BAR_SEEK_HEIGHT: f32 = 22.0;
 const TIME_ROW_HEIGHT: f32 = 20.0;
 const GLASS_BUTTON: f32 = 44.0;
 /// The chapter and title lines, which stand taller than the buttons beside them.
 const TOP_ROW_HEIGHT: f32 = 50.0;
-const SCRIM_HEIGHT: f32 = 240.0;
+/// The shadow behind the dock rises this far above it.
+const SCRIM_RISE: f32 = 80.0;
 /// The volume drawer: padding, slider, gap and level readout.
 const VOLUME_SLIDER_WIDTH: f32 = 104.0;
 const VOLUME_READOUT_WIDTH: f32 = 24.0;
@@ -60,6 +65,10 @@ fn glass_button(id: &'static str, glyph: Icon, size: f32, selected: bool) -> Sta
         .border_1()
         .border_color(theme::glass_rim())
         .shadow(theme::glass_shadow())
+        // A press on a button stays with it: the picture underneath would
+        // take two quick presses for a double-click (fullscreen), and a
+        // press near its edges for a rewind or fast-forward.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .cursor_pointer()
         .when(!selected, |el| {
             el.child(
@@ -160,13 +169,12 @@ impl PlayerView {
                 .flex_col()
                 .items_center()
                 .max_w(px(width))
-                .px(px(10.))
-                .py(px(5.))
+                .px_3()
+                .py_1()
                 .rounded(px(8.))
                 .bg(rgba(0x14141ce6))
                 .border_1()
                 .border_color(rgba(0xffffff33))
-                .shadow(theme::glass_shadow())
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format_time(time)))
                 .children(chapter.map(|title| {
                     div()
@@ -178,7 +186,7 @@ impl PlayerView {
                 }));
             div()
                 .absolute()
-                .bottom(px(BAR_SEEK_HEIGHT + 4.0))
+                .bottom(px(26.))
                 .left(relative(fraction))
                 .ml(px(-width / 2.0))
                 .w(px(width))
@@ -216,7 +224,8 @@ impl PlayerView {
                 el.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        this.start_drag(Drag::Seek, e.position, cx)
+                        cx.stop_propagation();
+                        this.start_drag(Drag::Seek, e.position, cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
@@ -293,6 +302,7 @@ impl PlayerView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     this.start_drag(Drag::Volume, e.position, cx);
                 }),
             )
@@ -379,6 +389,7 @@ impl PlayerView {
             .child(
                 div()
                     .id("mute")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .relative()
                     .flex()
                     .flex_none()
@@ -401,13 +412,7 @@ impl PlayerView {
     }
 
     pub(super) fn volume_icon(state: &PlayerState) -> Icon {
-        if state.muted || state.volume <= 0.0 {
-            Icon::VolumeMute
-        } else if state.volume < 50.0 {
-            Icon::VolumeLow
-        } else {
-            Icon::Volume
-        }
+        if state.muted || state.volume <= 0.0 { Icon::VolumeMute } else { Icon::Volume }
     }
 
     /// The time under the seek bar's right end: the length, or the time left
@@ -420,6 +425,7 @@ impl PlayerView {
         };
         div()
             .id("time")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex_none()
             .px(px(6.))
             .mr(px(-6.))
@@ -433,19 +439,60 @@ impl PlayerView {
             }))
     }
 
-    /// The dock: title and buttons, the seek bar, then the times.
-    pub(super) fn bar_controls(
-        &self,
-        state: &PlayerState,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// Play or pause in the middle of the picture, with buttons either side
+    /// that skip back and forward by the seek step (shown inside the arrow).
+    fn transport(&self, state: &PlayerState, cx: &mut Context<Self>) -> impl IntoElement {
+        let step = cx.global::<Settings>().seek_step;
+        let skip = |id: &'static str, glyph: Icon, seconds: f64, cx: &mut Context<Self>| {
+            div()
+                .relative()
+                .child(glass_button(id, glyph, SKIP_BUTTON, false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.with_player(cx, |p| {
+                            p.seek_relative(seconds);
+                            None
+                        });
+                    },
+                )))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .pt(px(2.))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(step.to_string()),
+                )
+        };
+        let playing = !state.paused;
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_10()
+            .child(skip("skip-back", Icon::SkipBack, -f64::from(step), cx))
+            .child(
+                glass_button(
+                    if playing { "pause" } else { "play" },
+                    if playing { Icon::Pause } else { Icon::Play },
+                    PLAY_BUTTON,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_pause_quietly(cx))),
+            )
+            .child(skip("skip-forward", Icon::SkipForward, f64::from(step), cx))
+    }
+
+    /// The title, the round buttons, the seek bar and the times, along the
+    /// bottom over a rising shadow.
+    fn bottom_bar(&self, state: &PlayerState, window: &Window, cx: &mut Context<Self>) -> Div {
         let fullscreen = window.is_fullscreen();
         let has_playlist = state.playlist.len() > 1;
-        let has_subtitles = state.tracks_of(TrackKind::Subtitle).next().is_some();
-        let subtitles_on = has_subtitles
-            && state.sub_visible
-            && state.tracks_of(TrackKind::Subtitle).any(|t| t.selected);
         let duration = state.duration.unwrap_or(0.0);
         let position =
             self.seek_preview.map_or(state.position.unwrap_or(0.0), |f| f64::from(f) * duration);
@@ -459,6 +506,7 @@ impl PlayerView {
             .flex_col()
             .flex_1()
             .min_w_0()
+            .gap(px(2.))
             .children(chapter.map(|chapter| {
                 // Opens the chapter list in the settings menu.
                 div()
@@ -472,6 +520,7 @@ impl PlayerView {
                     .cursor_pointer()
                     .hover(|s| s.text_color(theme::text()))
                     .when(chapters_open, |el| el.text_color(theme::text()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().min_w_0().truncate().child(chapter))
                     .child(icon(Icon::ChevronRight, 14.))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -482,53 +531,36 @@ impl PlayerView {
                 div()
                     .flex()
                     .min_w_0()
-                    .text_size(px(22.))
-                    .line_height(px(30.))
+                    .font_family(theme::FONT_DISPLAY)
+                    .text_size(px(24.))
+                    .line_height(px(32.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().min_w_0().truncate().child(title)),
             );
 
         let top_row = div()
+            .h(px(TOP_ROW_HEIGHT))
             .flex()
             .items_end()
             .gap_3()
             .child(heading)
-            .when(has_playlist, |el| {
-                el.child(glass_button("next", Icon::SkipNext, GLASS_BUTTON, false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.with_player(cx, |p| {
-                            p.playlist_next();
-                            None
-                        });
-                    }),
-                ))
-            })
             .child(self.volume_pill(state, cx))
-            .when(has_subtitles, |el| {
-                el.child(
-                    glass_button("subtitles", Icon::Subtitles, GLASS_BUTTON, subtitles_on)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.with_player(cx, |p| {
-                                p.toggle_sub_visibility();
-                                let value = if p.state.sub_visible { "Shown" } else { "Hidden" };
-                                Some(Osd::new(Icon::Subtitles, "Subtitles").value(value))
-                            });
-                        })),
-                )
-            })
+            // Audio, subtitles, speed and chapters, in one menu.
             .child(
                 glass_button("tracks", Icon::Settings, GLASS_BUTTON, self.panel == Panel::Tracks)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Tracks, cx))),
             )
-            .child(
-                glass_button(
-                    "playlist",
-                    Icon::Playlist,
-                    GLASS_BUTTON,
-                    self.panel == Panel::Playlist,
+            .when(has_playlist, |el| {
+                el.child(
+                    glass_button(
+                        "playlist",
+                        Icon::Playlist,
+                        GLASS_BUTTON,
+                        self.panel == Panel::Playlist,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Playlist, cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Playlist, cx))),
-            )
+            })
             .child(
                 glass_button(
                     "fullscreen",
@@ -557,13 +589,15 @@ impl PlayerView {
             .right_0()
             // A shadow rising from the bottom edge keeps white controls
             // readable over bright video. It's paint only, not a click target.
-            .child(div().absolute().bottom_0().left_0().right_0().h(px(SCRIM_HEIGHT)).bg(
-                linear_gradient(
-                    0.,
-                    linear_color_stop(rgba(0x000000d9), 0.),
-                    linear_color_stop(rgba(0x00000000), 1.),
+            .child(
+                div().absolute().bottom_0().left_0().right_0().h(px(DOCK_HEIGHT + SCRIM_RISE)).bg(
+                    linear_gradient(
+                        0.,
+                        linear_color_stop(rgba(0x000000d9), 0.),
+                        linear_color_stop(rgba(0x00000000), 1.),
+                    ),
                 ),
-            ))
+            )
             .child(
                 div()
                     .id("controls")
@@ -582,5 +616,31 @@ impl PlayerView {
                     .child(div().flex().child(self.seek_bar(state, cx)))
                     .child(times),
             )
+    }
+
+    /// Everything shown over the picture while the controls are up: a light
+    /// dim, the play and skip buttons in the middle and the dock along the
+    /// bottom, all in the part of the window a sidebar leaves.
+    pub(super) fn controls_overlay(
+        &self,
+        state: &PlayerState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sidebar = match self.panel {
+            Panel::Preferences => super::prefs::PANE_WIDTH,
+            Panel::Playlist => super::view::PLAYLIST_WIDTH,
+            _ => 0.0,
+        };
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right(px(sidebar))
+            // Keeps the white controls legible over bright video.
+            .bg(rgba(0x00000040))
+            .child(self.transport(state, cx))
+            .child(self.bottom_bar(state, window, cx))
     }
 }

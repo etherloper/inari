@@ -4,7 +4,7 @@
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Context, ElementId, InteractiveElement, IntoElement,
-    MouseMoveEvent, ParentElement, Styled, Window, WindowControlArea, div, ease_out_quint,
+    MouseMoveEvent, ParentElement, Styled, Window, WindowControlArea, div, ease_in_out,
     linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
 };
 
@@ -12,9 +12,9 @@ use super::view::icon;
 use super::{PlayerView, theme};
 use crate::assets::Icon;
 
-const TITLE_BAR_HEIGHT: f32 = 36.0;
-const BUTTON_WIDTH: f32 = 46.0;
-const SCRIM_HEIGHT: f32 = 110.0;
+const TITLE_BAR_HEIGHT: f32 = 40.0;
+const BUTTON_WIDTH: f32 = 48.0;
+const SCRIM_HEIGHT: f32 = 136.0;
 
 impl PlayerView {
     /// Room the title bar takes at the top of the window: none in fullscreen,
@@ -72,7 +72,7 @@ impl PlayerView {
                 el.child(div().absolute().top_0().left_0().right_0().h(px(SCRIM_HEIGHT)).bg(
                     linear_gradient(
                         180.,
-                        linear_color_stop(rgba(0x00000099), 0.),
+                        linear_color_stop(rgba(0x000000b3), 0.),
                         linear_color_stop(rgba(0x00000000), 1.),
                     ),
                 ))
@@ -102,7 +102,7 @@ impl PlayerView {
             Some((from, to, duration)) => decorations
                 .with_animation(
                     ElementId::NamedInteger("title-bar-fade".into(), self.controls_generation),
-                    Animation::new(duration).with_easing(ease_out_quint()),
+                    Animation::new(duration).with_easing(ease_in_out),
                     move |el, delta| el.opacity(from + (to - from) * delta),
                 )
                 .into_any_element(),

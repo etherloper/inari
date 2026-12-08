@@ -1,10 +1,13 @@
 //! The settings menu (YouTube-style: a list of settings that open sub-pages)
 //! and the playlist sidebar.
 
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, canvas,
-    div, prelude::FluentBuilder, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, Window, canvas, div, ease_out_quint,
+    prelude::FluentBuilder, px, relative, rgba,
 };
 
 use super::view::{PLAYLIST_WIDTH, icon, icon_button};
@@ -15,7 +18,10 @@ use crate::player::{
     format_time,
 };
 
-const SETTINGS_WIDTH: f32 = 320.0;
+const SETTINGS_WIDTH: f32 = 300.0;
+const MENU_ROW_HEIGHT: f32 = 38.0;
+const MENU_RISE: Duration = Duration::from_millis(200);
+const MENU_PAGE_SLIDE: Duration = Duration::from_millis(240);
 /// Track lists scroll past this height: five and a half 40px rows, so the cut-off
 /// row hints that there's more below.
 const TRACK_LIST_MAX_HEIGHT: f32 = 220.0;
@@ -162,7 +168,7 @@ fn menu_row(
         .flex()
         .items_center()
         .gap_3()
-        .h(px(40.))
+        .h(px(MENU_ROW_HEIGHT))
         .px_3()
         .rounded(px(8.))
         .cursor_pointer()
@@ -196,7 +202,7 @@ fn toggle_row(
         .flex()
         .items_center()
         .gap_3()
-        .h(px(40.))
+        .h(px(MENU_ROW_HEIGHT))
         .px_3()
         .child(icon(glyph, 18.))
         .child(div().flex_1().text_sm().child(with_key(label, key)))
@@ -220,7 +226,7 @@ fn option_row(
         .flex()
         .items_center()
         .gap_3()
-        .h(px(40.))
+        .h(px(MENU_ROW_HEIGHT))
         .px_3()
         .rounded(px(8.))
         .cursor_pointer()
@@ -306,7 +312,7 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(40.))
+                    .h(px(MENU_ROW_HEIGHT))
                     .pl(px(6.))
                     .pr_3()
                     .cursor_pointer()
@@ -495,7 +501,7 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .h(px(40.))
+                    .h(px(MENU_ROW_HEIGHT))
                     .px_3()
                     .rounded(px(8.))
                     .cursor_pointer()
@@ -763,6 +769,17 @@ impl PlayerView {
             SettingsPage::Chapters => self.chapters_page(state, cx),
         };
 
+        // A new page slides in from the right going in, from the left coming
+        // back, as it fades up. Keyed by page and opening, so it plays on
+        // each change.
+        let shift = if self.settings_page == SettingsPage::Main { -28.0 } else { 28.0 };
+        let page_key = self.menu_opened * 8 + self.settings_page as u64;
+        let page = div().child(page).with_animation(
+            ElementId::NamedInteger("menu-page".into(), page_key),
+            Animation::new(MENU_PAGE_SLIDE).with_easing(ease_out_quint()),
+            move |el, delta| el.opacity(delta).ml(px(shift * (1.0 - delta))),
+        );
+
         div()
             .id("settings-panel")
             .occlude()
@@ -773,12 +790,18 @@ impl PlayerView {
             .max_h(px(max_height))
             .overflow_y_scroll()
             .p(px(6.))
-            .rounded(px(14.))
-            .bg(theme::panel())
+            .rounded(px(12.))
+            .bg(rgba(0x000000eb))
             .border_1()
-            .border_color(theme::panel_border())
-            .shadow_lg()
+            .border_color(rgba(0xffffff33))
+            .shadow(theme::menu_shadow())
             .child(page)
+            // Opening: rises a little and fades in.
+            .with_animation(
+                ElementId::NamedInteger("menu-open".into(), self.menu_opened),
+                Animation::new(MENU_RISE).with_easing(ease_out_quint()),
+                move |el, delta| el.opacity(delta).bottom(px(bottom - 12.0 + 12.0 * delta)),
+            )
     }
 
     pub(super) fn playlist_panel(

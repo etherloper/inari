@@ -22,5 +22,10 @@ smallvec = "1.16.6"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
+# The frosted controls need a one-line fix to GPUI's alpha blending on Windows
+# (vendor/gpui/INARI_PATCH.md).
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

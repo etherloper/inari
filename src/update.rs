@@ -74,6 +74,14 @@ impl Progress {
     pub fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
     }
+
+    /// How much has arrived, from 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        (self.received() as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+    }
 }
 
 /// `owner/name`, from a `https://github.com/owner/name` repository URL.
