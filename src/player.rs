@@ -386,10 +386,6 @@ impl Player {
             ("ytdl", "no"),
             ("terminal", "no"),
             ("screenshot-directory", "~~desktop/"),
-            // The software renderer ignores rotation metadata, so Inari
-            // rotates with a filter instead (see `apply_rotation`), on both
-            // outputs so they behave the same.
-            ("video-rotate", "no"),
         ];
         let embedded = matches!(target, VideoTarget::Window(_));
         let wid = match &target {
@@ -407,6 +403,10 @@ impl Player {
         } else {
             // Frames go through the render API rather than an mpv window.
             options.push(("vo", "libmpv"));
+            // The software renderer ignores rotation metadata, so Inari
+            // rotates with a filter instead (see `apply_rotation`). mpv's
+            // GPU output rotates by itself.
+            options.push(("video-rotate", "no"));
         }
         if let Some(dir) = &watch_later {
             options.push(("watch-later-directory", dir));
@@ -481,7 +481,8 @@ impl Player {
             Prop::TrackList => {
                 self.state.tracks = self.read_tracks();
                 self.apply_rotation();
-                return None;
+                // A rotation turns the picture on its side.
+                return self.refresh_video_size();
             }
             Prop::ChapterList => {
                 self.state.chapters = self.read_chapters();
@@ -491,22 +492,7 @@ impl Player {
                 self.state.playlist = self.read_playlist();
                 return None;
             }
-            Prop::Width | Prop::Height => {
-                let size = match (
-                    self.mpv.get_property_int("dwidth"),
-                    self.mpv.get_property_int("dheight"),
-                ) {
-                    (Some(w), Some(h)) if w > 0 && h > 0 => {
-                        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
-                    }
-                    _ => None,
-                };
-                if size == self.state.video_size {
-                    return None;
-                }
-                self.state.video_size = size;
-                return Some(Notice::VideoSizeChanged);
-            }
+            Prop::Width | Prop::Height => return self.refresh_video_size(),
             _ => {}
         }
         let state = &mut self.state;
@@ -570,6 +556,25 @@ impl Player {
             .collect()
     }
 
+    /// Reads the size the picture is shown at, noting a change.
+    fn refresh_video_size(&mut self) -> Option<Notice> {
+        let size = match (self.mpv.get_property_int("dwidth"), self.mpv.get_property_int("dheight"))
+        {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+                // mpv's GPU output rotates after the filters that `dwidth`
+                // and `dheight` describe, so a quarter turn swaps them.
+                Some(if self.embedded && self.rotation % 180 == 90 { (h, w) } else { (w, h) })
+            }
+            _ => None,
+        };
+        if size == self.state.video_size {
+            return None;
+        }
+        self.state.video_size = size;
+        Some(Notice::VideoSizeChanged)
+    }
+
     /// Rotates the video to match the selected track's metadata. The filter
     /// goes first in the chain so later ones (the flip) act on the upright picture.
     fn apply_rotation(&mut self) {
@@ -581,6 +586,11 @@ impl Player {
             .unwrap_or(0)
             .rem_euclid(360);
         if rotation == self.rotation {
+            return;
+        }
+        if self.embedded {
+            // mpv's GPU output rotates by itself (`video-rotate`).
+            self.rotation = rotation;
             return;
         }
         if self.rotation != 0 {
@@ -828,11 +838,25 @@ impl Player {
         self.state.looping = looping;
     }
 
-    /// Mirrors the video with a labelled filter, so toggling it again
-    /// removes exactly that filter and leaves any others alone.
+    /// Mirrors the video. With mpv's GPU output the frames stay on the
+    /// graphics card, where filters such as `hflip` can't reach them, so a
+    /// small shader mirrors the picture instead. The software output uses a
+    /// labelled filter, so toggling it again removes exactly that one.
     pub fn toggle_flip(&mut self) {
-        self.run(&["vf", "toggle", "@inari-hflip:hflip"]);
-        self.state.flipped = !self.state.flipped;
+        let flipped = !self.state.flipped;
+        if self.embedded {
+            let shader = std::env::temp_dir().join("inari-hflip.glsl");
+            if flipped && let Err(err) = std::fs::write(&shader, HFLIP_SHADER) {
+                eprintln!("inari: can't write {}: {err}", shader.display());
+                return;
+            }
+            let shader = shader.to_string_lossy();
+            let action = if flipped { "append" } else { "remove" };
+            self.run(&["change-list", "glsl-shaders", action, &shader]);
+        } else {
+            self.run(&["vf", "toggle", "@inari-hflip:hflip"]);
+        }
+        self.state.flipped = flipped;
     }
 
     /// Sets the speed in 0.05 steps, the granularity of the speed slider.
@@ -903,6 +927,17 @@ pub fn format_time(seconds: f64) -> String {
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
+
+/// An mpv user shader that mirrors the finished picture left to right.
+/// It runs on the output, after scaling and rotation, so it always flips
+/// what's on screen horizontally.
+const HFLIP_SHADER: &str = "//!HOOK OUTPUT
+//!BIND HOOKED
+//!DESC Inari: flip horizontally
+vec4 hook() {
+    return HOOKED_tex(vec2(1.0 - HOOKED_pos.x, HOOKED_pos.y));
+}
+";
 
 /// Adjusts a settings-driven option to the video output: mpv's own GPU
 /// output can keep hardware-decoded frames on the GPU, where the software
