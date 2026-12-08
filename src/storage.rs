@@ -1,4 +1,5 @@
-//! Per-user data: where Inari keeps resume positions and recent files.
+//! Per-user data: where Inari keeps resume positions, recent files and the
+//! window's size.
 
 use std::path::{Path, PathBuf};
 
@@ -66,10 +67,58 @@ pub fn clear_recent(recent: &mut Vec<PathBuf>) {
 fn save_recent(recent: &[PathBuf]) {
     let Some(file) = recent_file() else { return };
     let text: String = recent.iter().map(|p| format!("{}\n", p.display())).collect();
+    write(&file, &text);
+}
+
+/// The window's size when Inari last closed, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowSize {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+fn window_file() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("window.txt"))
+}
+
+pub fn load_window_size() -> Option<WindowSize> {
+    let file = window_file()?;
+    match std::fs::read_to_string(&file) {
+        Ok(text) => parse_window_size(&text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            eprintln!("inari: can't read {}: {err}", file.display());
+            None
+        }
+    }
+}
+
+pub fn save_window_size(size: WindowSize) {
+    let Some(file) = window_file() else { return };
+    write(&file, &format_window_size(size));
+}
+
+/// "960 540", followed by " maximized" if the window was.
+fn format_window_size(size: WindowSize) -> String {
+    let maximized = if size.maximized { " maximized" } else { "" };
+    format!("{} {}{maximized}\n", size.width.round(), size.height.round())
+}
+
+fn parse_window_size(text: &str) -> Option<WindowSize> {
+    let mut words = text.split_whitespace();
+    let width: f32 = words.next()?.parse().ok()?;
+    let height: f32 = words.next()?.parse().ok()?;
+    let maximized = words.next() == Some("maximized");
+    let valid = |v: f32| v.is_finite() && v > 0.0;
+    (valid(width) && valid(height)).then_some(WindowSize { width, height, maximized })
+}
+
+fn write(file: &Path, text: &str) {
     let result = file
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&file, text));
+        .and_then(|()| std::fs::write(file, text));
     if let Err(err) = result {
         eprintln!("inari: can't save {}: {err}", file.display());
     }
@@ -84,6 +133,17 @@ fn remember(recent: &mut Vec<PathBuf>, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_size_round_trips() {
+        let size = WindowSize { width: 1280.0, height: 720.0, maximized: true };
+        assert_eq!(parse_window_size(&format_window_size(size)), Some(size));
+        let size = WindowSize { maximized: false, ..size };
+        assert_eq!(format_window_size(size), "1280 720\n");
+        assert_eq!(parse_window_size("1280 720\n"), Some(size));
+        assert_eq!(parse_window_size("nonsense"), None);
+        assert_eq!(parse_window_size("0 720"), None);
+    }
 
     #[test]
     fn remember_dedupes_and_caps() {

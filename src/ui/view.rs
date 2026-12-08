@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
-use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, sub_margin_for_overlay};
+use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, TrackKind, sub_margin_for_overlay};
 use crate::settings::ScrollAction;
 
 pub(super) const PLAYLIST_WIDTH: f32 = 320.0;
@@ -47,9 +47,17 @@ fn section_label(label: &'static str) -> impl IntoElement {
 
 impl PlayerView {
     fn video_layer(&self, state: Option<&PlayerState>) -> impl IntoElement {
-        let target = self.player.as_ref().map(|p| p.video().target_size());
+        let target = self.player.as_ref().and_then(|p| p.video()).map(|v| v.target_size());
         let has_video = state.is_some_and(PlayerState::has_video);
-        let audio_only = state.is_some_and(|s| !s.idle && !s.has_video());
+        // Only once the tracks are known: a video's size arrives a moment
+        // after it starts loading, and it isn't music in the meantime.
+        let audio_only = !self.opening
+            && state.is_some_and(|s| {
+                !s.idle
+                    && !s.has_video()
+                    && !s.tracks.is_empty()
+                    && s.tracks_of(TrackKind::Video).next().is_none()
+            });
         div()
             .absolute()
             .inset_0()
@@ -354,6 +362,35 @@ impl PlayerView {
     }
 }
 
+/// What sits behind the UI where the video goes.
+enum VideoCover {
+    /// A solid backdrop: no video yet, or video drawn by the UI itself.
+    Opaque,
+    /// The backdrop fading away as mpv's own output appears.
+    Fading(f32),
+    /// Nothing: mpv's video window shows through.
+    None,
+}
+
+impl PlayerView {
+    fn video_cover(&self, window: &mut Window) -> VideoCover {
+        #[cfg(windows)]
+        let embedded = self.video_host.is_some();
+        #[cfg(not(windows))]
+        let embedded = false;
+        let Some(elapsed) = self.video_ready_at.filter(|_| embedded).map(|at| at.elapsed()) else {
+            return VideoCover::Opaque;
+        };
+        let (hold, fade) = (super::COVER_HOLD, super::COVER_FADE);
+        if elapsed >= hold + fade {
+            return VideoCover::None;
+        }
+        window.request_animation_frame();
+        let faded = elapsed.saturating_sub(hold).as_secs_f32() / fade.as_secs_f32();
+        VideoCover::Fading(1.0 - faded)
+    }
+}
+
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for image in self.retired.drain(..) {
@@ -378,6 +415,14 @@ impl Render for PlayerView {
 
         // Lift subtitles above the controls while they're showing.
         let viewport = window.viewport_size();
+        #[cfg(windows)]
+        if let Some(host) = self.video_host.as_mut() {
+            let scale = window.scale_factor();
+            host.resize(
+                (viewport.width / px(1.) * scale).round() as i32,
+                (viewport.height / px(1.) * scale).round() as i32,
+            );
+        }
         if let Some(player) = self.player.as_mut() {
             let margin = match player.state.video_size {
                 Some((w, h)) if shown && !idle => sub_margin_for_overlay(
@@ -397,7 +442,15 @@ impl Render for PlayerView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(theme::backdrop())
+            // With mpv drawing into its own window underneath, the root
+            // stays clear and a cover hides that window until it has video.
+            .map(|el| match self.video_cover(window) {
+                VideoCover::Opaque => el.bg(theme::backdrop()),
+                VideoCover::None => el,
+                VideoCover::Fading(opacity) => {
+                    el.child(div().absolute().inset_0().bg(theme::backdrop()).opacity(opacity))
+                }
+            })
             .text_color(theme::text())
             .font_family(theme::FONT)
             .text_sm()
@@ -465,11 +518,11 @@ impl Render for PlayerView {
         let Some(state) = state else { return root.children(title_bar) };
 
         root.child(self.video_layer(Some(&state)))
-            .when(idle, |el| el.child(self.welcome(cx)))
+            .when(idle && !self.opening, |el| el.child(self.welcome(cx)))
             .children(self.render_osd())
             .children(self.render_play_flash())
             .children(self.render_hold_osd())
-            .when((shown || fading_out) && !idle, |el| {
+            .when((shown || fading_out) && !idle && !self.opening, |el| {
                 let generation = self.controls_generation;
                 let (duration, from, to) = if shown {
                     (super::CONTROLS_FADE_IN, 0.0, 1.0)

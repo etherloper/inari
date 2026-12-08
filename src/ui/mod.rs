@@ -25,7 +25,7 @@ use gpui::{
 use smallvec::smallvec;
 
 use crate::assets::Icon;
-use crate::player::{Notice, Player, PlayerConfig, TrackKind, format_time};
+use crate::player::{Notice, Player, PlayerConfig, TrackKind, VideoTarget, format_time};
 use crate::settings::Settings;
 use crate::storage;
 use crate::video::Frame;
@@ -115,6 +115,14 @@ fn hide_controls_after(cx: &App) -> Duration {
 /// How long the control dock takes to fade in and out.
 const CONTROLS_FADE_IN: Duration = Duration::from_millis(120);
 const CONTROLS_FADE_OUT: Duration = Duration::from_millis(220);
+/// How long to gather mpv events before redrawing, when mpv draws the video.
+const EVENT_BATCH: Duration = Duration::from_millis(50);
+/// The black cover over the video stays a moment after mpv's output comes
+/// up (its first frame may still be on the way), then fades out.
+const COVER_HOLD: Duration = Duration::from_millis(80);
+const COVER_FADE: Duration = Duration::from_millis(220);
+/// The longest the window stays dark waiting for a file to load.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -151,6 +159,18 @@ enum Wake {
 
 pub struct PlayerView {
     player: Option<Player>,
+    /// The native window mpv draws into, under the transparent UI. Declared
+    /// after `player` so mpv lets go of it before it's destroyed.
+    #[cfg(windows)]
+    video_host: Option<crate::video_host::VideoHost>,
+    /// When mpv's video output came up, to fade out the black cover that
+    /// hides the empty host until then.
+    video_ready_at: Option<Instant>,
+    /// A file is on its way in from an idle player (say, opened from File
+    /// Explorer). Until it loads the window stays dark instead of flashing
+    /// the welcome screen.
+    opening: bool,
+    opening_task: Option<Task<()>>,
     focus: FocusHandle,
     startup_error: Option<SharedString>,
     frame: Option<Arc<RenderImage>>,
@@ -233,14 +253,28 @@ impl PlayerView {
             volume: f64::from(settings.default_volume),
         };
         let settings_changed = cx.observe_global::<Settings>(Self::on_settings_changed);
+        // On Windows mpv draws straight into a child window; elsewhere, or if
+        // that window can't be made, frames come through the software renderer.
+        #[cfg(windows)]
+        let video_host = crate::video_host::VideoHost::new(&*window)
+            .inspect_err(|err| eprintln!("inari: no native video window: {err:#}"))
+            .ok();
+        #[cfg(windows)]
+        let embedded = video_host.as_ref().map(|host| host.wid());
+        #[cfg(not(windows))]
+        let embedded: Option<i64> = None;
+        let target = match embedded {
+            Some(wid) => VideoTarget::Window(wid),
+            None => VideoTarget::Frames(Box::new(move || {
+                let _ = frame_tx.unbounded_send(Wake::Frame);
+            })),
+        };
         let player = Player::new(
             &config,
             move || {
                 let _ = wake_tx.unbounded_send(Wake::Events);
             },
-            move || {
-                let _ = frame_tx.unbounded_send(Wake::Frame);
-            },
+            target,
         );
         let (player, startup_error) = match player {
             Ok(player) => (Some(player), None),
@@ -266,12 +300,23 @@ impl PlayerView {
                     if updated.is_err() {
                         break;
                     }
+                    // With mpv drawing the video itself, the only steady stream
+                    // of wakeups is the position ticking every frame; redrawing
+                    // the UI for each one is wasted work, so take them in batches.
+                    if embedded.is_some() {
+                        cx.background_executor().timer(EVENT_BATCH).await;
+                    }
                 }
             })
         });
 
         let mut view = Self {
             player,
+            #[cfg(windows)]
+            video_host,
+            video_ready_at: None,
+            opening: false,
+            opening_task: None,
             focus,
             startup_error,
             frame: None,
@@ -335,13 +380,17 @@ impl PlayerView {
 
     fn on_wake(&mut self, events: bool, frame: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(player) = self.player.as_mut() else { return };
-        let new_frame = if frame { player.video().take_frame() } else { None };
+        let new_frame = if frame { player.video().and_then(|v| v.take_frame()) } else { None };
         let notices = if events { player.process_events() } else { Vec::new() };
         if let Some(frame) = new_frame {
             self.set_frame(frame);
         }
         for notice in notices {
             self.on_notice(notice, window, cx);
+        }
+        let ready = self.state().is_some_and(|s| s.video_ready);
+        if ready != self.video_ready_at.is_some() {
+            self.video_ready_at = ready.then(Instant::now);
         }
         cx.notify();
     }
@@ -359,6 +408,14 @@ impl PlayerView {
         }
     }
 
+    fn finish_opening(&mut self, cx: &mut Context<Self>) {
+        if self.opening {
+            self.opening = false;
+            self.opening_task = None;
+            cx.notify();
+        }
+    }
+
     fn on_notice(&mut self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
         match notice {
             Notice::StartFile => {
@@ -368,6 +425,7 @@ impl PlayerView {
                 self.resize_to_video = true;
             }
             Notice::FileLoaded => {
+                self.finish_opening(cx);
                 let path = self.state().and_then(|s| s.path.clone());
                 if let Some(path) = path {
                     let path = PathBuf::from(path);
@@ -386,6 +444,7 @@ impl PlayerView {
                 }
             }
             Notice::PlaybackError(error) => {
+                self.finish_opening(cx);
                 self.show_osd(
                     Osd::new(Icon::Alert, "Couldn't play this file").value(error).error(),
                     cx,
@@ -483,6 +542,14 @@ impl PlayerView {
         let Some(player) = self.player.as_mut() else { return };
         let (subtitles, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_subtitle(p));
         if !media.is_empty() {
+            if player.state.idle {
+                self.opening = true;
+                // In case mpv never reports back, don't stay dark forever.
+                self.opening_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(OPENING_TIMEOUT).await;
+                    let _ = this.update(cx, |this, cx| this.finish_opening(cx));
+                }));
+            }
             player.open(&media, append);
         }
         // Dropping a subtitle file onto a playing video loads it, like IINA.
@@ -869,6 +936,7 @@ fn is_subtitle(path: &std::path::Path) -> bool {
 }
 
 const MIN_WINDOW_WIDTH: f32 = 480.0;
+const MIN_WINDOW_HEIGHT: f32 = 270.0;
 
 /// Scales `video` (logical pixels) down to fit `max`, then up to the
 /// minimum window width, keeping the aspect ratio.
@@ -904,28 +972,65 @@ fn snap_volume(volume: f64) -> f64 {
     ((volume / 5.0).round() * 5.0).clamp(0.0, crate::player::VOLUME_MAX)
 }
 
+/// Remembers the window's size for next time. In fullscreen or maximized,
+/// that's the size it returns to, so restoring it later lands somewhere sane.
+fn save_window_size(window: &Window) {
+    use gpui::WindowBounds;
+
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) => (bounds, true),
+    };
+    storage::save_window_size(storage::WindowSize {
+        width: bounds.size.width / px(1.),
+        height: bounds.size.height / px(1.),
+        maximized,
+    });
+}
+
 /// Opens the main window.
 pub fn open_window(initial_paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
     use gpui::{TitlebarOptions, WindowBounds, WindowOptions};
 
-    let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
+    // Open at the size Inari last closed at, if it still fits the screen.
+    let remembered = storage::load_window_size();
+    let (mut width, mut height) = remembered.map_or((960.0, 540.0), |s| (s.width, s.height));
+    if let Some(display) = cx.primary_display() {
+        let screen = display.bounds().size;
+        width = width.min(screen.width / px(1.));
+        height = height.min(screen.height / px(1.));
+    }
+    let bounds = Bounds::centered(
+        None,
+        size(px(width.max(MIN_WINDOW_WIDTH)), px(height.max(MIN_WINDOW_HEIGHT))),
+        cx,
+    );
+    let window_bounds = if remembered.is_some_and(|s| s.maximized) {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
     let window = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
             // Frameless: the video runs to the top edge, under our own title bar.
             titlebar: Some(TitlebarOptions {
                 title: Some("Inari".into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(480.), px(270.))),
+            window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+            // Lets mpv's video window show through where the UI doesn't paint.
+            #[cfg(windows)]
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             app_id: Some("inari".into()),
             ..Default::default()
         },
         |window, cx| {
             let view = cx.new(|cx| PlayerView::new(initial_paths, window, cx));
             let closing = view.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
+                save_window_size(window);
                 let _ = closing.update(cx, |view, _| view.shutdown());
                 // Closing the player quits the app.
                 cx.defer(|cx| cx.quit());

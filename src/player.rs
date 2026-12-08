@@ -187,6 +187,8 @@ pub struct PlayerState {
     /// Video mirrored left to right.
     pub flipped: bool,
     pub video_size: Option<(u32, u32)>,
+    /// mpv's video output is up, so pictures are reaching the screen.
+    pub video_ready: bool,
     pub tracks: Vec<Track>,
     /// In order of start time.
     pub chapters: Vec<Chapter>,
@@ -213,6 +215,7 @@ impl Default for PlayerState {
             looping: false,
             flipped: false,
             video_size: None,
+            video_ready: false,
             tracks: Vec::new(),
             chapters: Vec::new(),
             playlist: Vec::new(),
@@ -274,6 +277,7 @@ enum Prop {
     SubScale,
     AudioDelay,
     SubVisibility,
+    VoConfigured,
 }
 
 const OBSERVED: &[(Prop, &str, Format)] = &[
@@ -296,6 +300,7 @@ const OBSERVED: &[(Prop, &str, Format)] = &[
     (Prop::SubScale, "sub-scale", Format::Double),
     (Prop::AudioDelay, "audio-delay", Format::Double),
     (Prop::SubVisibility, "sub-visibility", Format::Flag),
+    (Prop::VoConfigured, "vo-configured", Format::Flag),
 ];
 
 pub const VOLUME_MAX: f64 = 130.0;
@@ -307,13 +312,15 @@ pub const SPEED_SLIDER_MAX: f64 = 2.0;
 pub struct Player {
     // Field order matters: the video thread holds a render context that must
     // be freed before the mpv handle is destroyed.
-    video: VideoOutput,
+    video: Option<VideoOutput>,
     mpv: Arc<Mpv>,
     pub state: PlayerState,
     has_file: bool,
     sub_margin: Option<f64>,
     /// Rotation the `@inari-rotate` filter currently applies, in degrees.
     rotation: i64,
+    /// mpv draws into a native window rather than handing frames over.
+    embedded: bool,
 }
 
 /// mpv's default `sub-margin-y`.
@@ -334,6 +341,16 @@ pub fn sub_margin_for_overlay(viewport: (f32, f32), video_aspect: f32, covered: 
     DEFAULT_SUB_MARGIN + f64::from(overlap / shown_height * 720.0)
 }
 
+/// Where mpv draws the picture.
+pub enum VideoTarget {
+    /// mpv's own GPU output (`vo=gpu-next`) inside the native window with
+    /// this handle, which sits under the transparent UI.
+    Window(i64),
+    /// Software-rendered frames handed to the UI; the callback fires (from
+    /// the video thread) whenever one is ready.
+    Frames(Box<dyn Fn() + Send>),
+}
+
 pub struct PlayerConfig {
     pub watch_later_dir: Option<PathBuf>,
     /// Options from the user's settings (see `Settings::mpv_options`).
@@ -349,13 +366,11 @@ impl Player {
     pub fn new(
         config: &PlayerConfig,
         on_wakeup: impl Fn() + Send + Sync + 'static,
-        on_frame: impl Fn() + Send + 'static,
+        target: VideoTarget,
     ) -> Result<Self> {
         let watch_later =
             config.watch_later_dir.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         let mut options: Vec<(&str, &str)> = vec![
-            // Frames go through the render API rather than an mpv window.
-            ("vo", "libmpv"),
             // Don't read the user's mpv config or key bindings; Inari owns the UI.
             ("config", "no"),
             ("input-default-bindings", "no"),
@@ -372,22 +387,48 @@ impl Player {
             ("terminal", "no"),
             ("screenshot-directory", "~~desktop/"),
             // The software renderer ignores rotation metadata, so Inari
-            // rotates with a filter instead (see `apply_rotation`).
+            // rotates with a filter instead (see `apply_rotation`), on both
+            // outputs so they behave the same.
             ("video-rotate", "no"),
         ];
+        let embedded = matches!(target, VideoTarget::Window(_));
+        let wid = match &target {
+            VideoTarget::Window(wid) => wid.to_string(),
+            VideoTarget::Frames(_) => String::new(),
+        };
+        if embedded {
+            options.extend([
+                ("wid", wid.as_str()),
+                ("vo", "gpu-next"),
+                // The UI draws its own pointer over the video.
+                ("input-cursor", "no"),
+                ("cursor-autohide", "no"),
+            ]);
+        } else {
+            // Frames go through the render API rather than an mpv window.
+            options.push(("vo", "libmpv"));
+        }
         if let Some(dir) = &watch_later {
             options.push(("watch-later-directory", dir));
         }
         let volume = config.volume.clamp(0.0, VOLUME_MAX).to_string();
         options.push(("volume", &volume));
-        options.extend(config.options.iter().map(|(name, value)| (*name, value.as_str())));
+        options.extend(
+            config
+                .options
+                .iter()
+                .map(|(name, value)| (*name, output_option(embedded, name, value))),
+        );
         let mpv = Arc::new(Mpv::new(&options)?);
         mpv.request_log_messages("warn")?;
         for (index, (_, name, format)) in OBSERVED.iter().enumerate() {
             mpv.observe_property(index as u64, name, *format)?;
         }
         mpv.set_wakeup_callback(on_wakeup);
-        let video = VideoOutput::spawn(mpv.clone(), on_frame)?;
+        let video = match target {
+            VideoTarget::Window(_) => None,
+            VideoTarget::Frames(on_frame) => Some(VideoOutput::spawn(mpv.clone(), on_frame)?),
+        };
         Ok(Self {
             video,
             mpv,
@@ -395,11 +436,13 @@ impl Player {
             has_file: false,
             sub_margin: None,
             rotation: 0,
+            embedded,
         })
     }
 
-    pub fn video(&self) -> &VideoOutput {
-        &self.video
+    /// The software video output, when frames come to the UI.
+    pub fn video(&self) -> Option<&VideoOutput> {
+        self.video.as_ref()
     }
 
     /// Applies all pending mpv events to `state`.
@@ -490,6 +533,7 @@ impl Player {
             Prop::MediaTitle => state.media_title = string(value),
             Prop::Path => state.path = string(value),
             Prop::IdleActive => state.idle = flag(&value),
+            Prop::VoConfigured => state.video_ready = flag(&value),
             Prop::PlaylistPos => {
                 state.playlist_pos = match value {
                     PropertyValue::Int(i) => usize::try_from(i).ok(),
@@ -762,7 +806,9 @@ impl Player {
     /// auto-load preferences take effect from the next file.
     pub fn apply_options(&mut self, options: &[(&'static str, String)]) {
         for (name, value) in options {
-            if let Err(err) = self.mpv.set_property_string(name, value) {
+            if let Err(err) =
+                self.mpv.set_property_string(name, output_option(self.embedded, name, value))
+            {
                 eprintln!("inari: {err:#}");
             }
             if *name == "sub-scale"
@@ -856,6 +902,16 @@ pub fn format_time(seconds: f64) -> String {
     let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// Adjusts a settings-driven option to the video output: mpv's own GPU
+/// output can keep hardware-decoded frames on the GPU, where the software
+/// renderer needs them copied back.
+fn output_option<'a>(embedded: bool, name: &str, value: &'a str) -> &'a str {
+    match (embedded, name, value) {
+        (true, "hwdec", "auto-copy-safe") => "auto-safe",
+        _ => value,
+    }
 }
 
 /// The lavfi filter that turns a picture rotated by `degrees` (clockwise)

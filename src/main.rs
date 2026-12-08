@@ -9,6 +9,8 @@ mod storage;
 mod ui;
 mod update;
 mod video;
+#[cfg(windows)]
+mod video_host;
 
 use std::path::PathBuf;
 

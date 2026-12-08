@@ -2718,9 +2718,11 @@ dependencies = [
  "gpui",
  "image",
  "libloading 0.9.1",
+ "raw-window-handle",
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
