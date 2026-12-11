@@ -20,6 +20,52 @@ pub fn data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Where downloads Inari can fetch again (programme guides, channel logos)
+/// are kept.
+pub fn cache_dir() -> Option<PathBuf> {
+    let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "windows") {
+        env("LOCALAPPDATA").map(|dir| dir.join("Inari").join("cache"))
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|home| home.join("Library/Caches/Inari"))
+    } else {
+        env("XDG_CACHE_HOME")
+            .or_else(|| env("HOME").map(|home| home.join(".cache")))
+            .map(|dir| dir.join("inari"))
+    }
+}
+
+fn last_channels_file() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("channels.txt"))
+}
+
+/// The channel last watched from each channel playlist, as
+/// (playlist, channel URL).
+fn load_last_channels() -> Vec<(String, String)> {
+    let Some(file) = last_channels_file() else { return Vec::new() };
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(list, channel)| (list.to_owned(), channel.to_owned()))
+        .collect()
+}
+
+/// The channel last watched from the playlist at `list`.
+pub fn last_channel(list: &str) -> Option<String> {
+    load_last_channels().into_iter().find(|(l, _)| l == list).map(|(_, channel)| channel)
+}
+
+pub fn save_last_channel(list: &str, channel: &str) {
+    let Some(file) = last_channels_file() else { return };
+    let mut entries = load_last_channels();
+    entries.retain(|(l, _)| l != list);
+    entries.insert(0, (list.to_owned(), channel.to_owned()));
+    entries.truncate(RECENT_LIMIT * 2);
+    let text: String = entries.iter().map(|(l, c)| format!("{l}\t{c}\n")).collect();
+    write(&file, &text);
+}
+
 pub fn watch_later_dir() -> Option<PathBuf> {
     let dir = data_dir()?.join("watch_later");
     match std::fs::create_dir_all(&dir) {

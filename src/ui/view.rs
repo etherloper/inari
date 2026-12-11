@@ -33,6 +33,18 @@ fn recent_label(path: &std::path::Path) -> (Icon, String, String) {
     (Icon::Film, name, folder)
 }
 
+/// A quiet line in the middle of the window while something loads.
+fn loading_note(text: &'static str) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme::text_muted())
+        .child(text)
+}
+
 pub(super) fn icon(icon: Icon, size: f32) -> impl IntoElement {
     svg().path(icon.path()).size(px(size)).flex_none().text_color(theme::text())
 }
@@ -478,10 +490,12 @@ impl Render for PlayerView {
             player.set_sub_margin(margin);
         }
 
-        let typing = self.open_dialog.is_some();
+        let typing =
+            self.open_dialog.is_some() || self.guide_open() || self.tv_search_focused(window, cx);
         let root = div()
             .id("player")
-            // While the Open URL dialog is up, typing goes to its field.
+            // While the Open URL dialog or the channel search has the
+            // keyboard, typing goes to its field.
             .key_context(if typing { super::DIALOG_CONTEXT_ROOT } else { super::CONTEXT })
             .track_focus(&self.focus)
             .size_full()
@@ -565,6 +579,7 @@ impl Render for PlayerView {
 
         root.child(self.video_layer(Some(&state)))
             .when(idle && !self.opening, |el| el.child(self.welcome(cx)))
+            .when(self.loading_playlist(), |el| el.child(loading_note("Loading channels…")))
             .when(controls_up, |el| {
                 let generation = self.controls_generation;
                 let (from, to) = if shown { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -581,12 +596,17 @@ impl Render for PlayerView {
                 el.child(self.settings_panel(&state, window, cx))
             })
             .when(self.panel == Panel::Playlist, |el| {
-                el.child(self.playlist_panel(&state, window, cx))
+                if self.tv.is_some() {
+                    el.child(self.channels_panel(window, cx))
+                } else {
+                    el.child(self.playlist_panel(&state, window, cx).into_any_element())
+                }
             })
             .when(self.panel == Panel::Preferences, |el| {
                 el.child(self.preferences_pane(window, cx))
             })
             .children(self.drag_tracker(cx))
+            .children(self.guide_overlay(window, cx))
             .children(self.url_dialog(cx))
             .children(title_bar)
     }

@@ -7,9 +7,11 @@ mod open_dialog;
 mod osd;
 mod panels;
 mod prefs;
+mod scrollbar;
 mod text_field;
 mod theme;
 mod titlebar;
+mod tv;
 mod view;
 
 use std::cell::Cell;
@@ -67,6 +69,7 @@ actions!(
         FrameBackStep,
         TogglePlaylist,
         ToggleTracks,
+        ToggleGuide,
         Screenshot,
         OpenSettings,
         Quit,
@@ -115,6 +118,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(",", FrameBackStep, ctx),
         KeyBinding::new("p", TogglePlaylist, ctx),
         KeyBinding::new("t", ToggleTracks, ctx),
+        KeyBinding::new("g", ToggleGuide, ctx),
         KeyBinding::new("s", Screenshot, ctx),
         KeyBinding::new("secondary-q", Quit, ctx),
         KeyBinding::new("secondary-,", OpenSettings, ctx),
@@ -123,6 +127,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
     .into_iter()
     .chain(text_field::key_bindings())
+    .chain(tv::key_bindings())
+    .chain(tv::guide::key_bindings())
     .collect()
 }
 
@@ -262,6 +268,10 @@ pub struct PlayerView {
     hold_epoch: u64,
     hold_ended_at: Option<Instant>,
     recent: Vec<PathBuf>,
+    /// The channel playlist playing, with its guide.
+    tv: Option<tv::Tv>,
+    /// Reading a playlist that may list TV channels.
+    playlist_task: Option<Task<()>>,
     /// The Open URL dialog's address field, while the dialog is up.
     open_dialog: Option<open_dialog::OpenDialog>,
     scroll_accumulator: f32,
@@ -400,6 +410,8 @@ impl PlayerView {
             osd_task: None,
             recent: if settings.remember_recent { storage::load_recent() } else { Vec::new() },
             open_dialog: None,
+            tv: None,
+            playlist_task: None,
             scroll_accumulator: 0.0,
             resize_to_video: false,
             applied_options,
@@ -489,7 +501,11 @@ impl PlayerView {
             }
             Notice::FileLoaded => {
                 self.finish_opening(cx);
-                let path = self.state().and_then(|s| s.path.clone());
+                // While TV plays, the playlist is what's worth reopening.
+                let path = self
+                    .tv_source()
+                    .map(str::to_owned)
+                    .or_else(|| self.state().and_then(|s| s.path.clone()));
                 if let Some(path) = path {
                     let streamed = is_url(&path);
                     let path = PathBuf::from(path);
@@ -510,7 +526,16 @@ impl PlayerView {
             Notice::PlaybackError(error) => {
                 self.finish_opening(cx);
                 self.show_osd(
-                    Osd::new(Icon::Alert, "Couldn't play this file").value(error).error(),
+                    Osd::new(
+                        Icon::Alert,
+                        if self.tv.is_some() {
+                            "Couldn't play this channel"
+                        } else {
+                            "Couldn't play this file"
+                        },
+                    )
+                    .value(error)
+                    .error(),
                     cx,
                 );
             }
@@ -603,9 +628,20 @@ impl PlayerView {
     // ----- opening files ---------------------------------------------------
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, append: bool, cx: &mut Context<Self>) {
-        let Some(player) = self.player.as_mut() else { return };
         let (subtitles, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_subtitle(p));
+        // A single playlist may be a list of TV channels: read it first.
+        if let [playlist] = media.as_slice()
+            && !append
+            && crate::iptv::is_playlist(&playlist.to_string_lossy())
+        {
+            self.load_playlist(playlist.clone(), cx);
+            return;
+        }
+        let Some(player) = self.player.as_mut() else { return };
         if !media.is_empty() {
+            if !append {
+                self.tv = None;
+            }
             let idle = player.state.idle;
             player.open(&media, append);
             if idle {
@@ -962,13 +998,22 @@ impl PlayerView {
                 cx.listener(|this, _: &OpenUrl, window, cx| this.open_url_dialog(window, cx)),
             )
             .on_action(cx.listener(|this, _: &PasteUrl, _, cx| this.paste_url(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleGuide, window, cx| this.toggle_guide(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &NextFile, _, cx| {
+                if this.tv.is_some() {
+                    return this.step_channel(1, cx);
+                }
                 this.with_player(cx, |p| {
                     p.playlist_next();
                     None
                 });
             }))
             .on_action(cx.listener(|this, _: &PrevFile, _, cx| {
+                if this.tv.is_some() {
+                    return this.step_channel(-1, cx);
+                }
                 this.with_player(cx, |p| {
                     p.playlist_prev();
                     None

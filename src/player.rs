@@ -329,7 +329,14 @@ pub struct Player {
     rotation: i64,
     /// mpv draws into a native window rather than handing frames over.
     embedded: bool,
+    /// Playing an IPTV channel: live, so nothing resumes or is resumed.
+    channel: bool,
+    /// The settings' resume options, held back while a channel plays.
+    resume_options: Vec<(&'static str, String)>,
 }
+
+/// The options that make files resume where they were left.
+const RESUME_OPTIONS: [&str; 2] = ["save-position-on-quit", "resume-playback"];
 
 /// mpv's default `sub-margin-y`.
 pub const DEFAULT_SUB_MARGIN: f64 = 34.0;
@@ -445,6 +452,13 @@ impl Player {
             sub_margin: None,
             rotation: 0,
             embedded,
+            channel: false,
+            resume_options: config
+                .options
+                .iter()
+                .filter(|(name, _)| RESUME_OPTIONS.contains(name))
+                .cloned()
+                .collect(),
         })
     }
 
@@ -652,6 +666,7 @@ impl Player {
     pub fn open(&mut self, paths: &[PathBuf], append: bool) {
         if !append {
             self.save_position();
+            self.leave_channels();
         }
         let append = append && !self.state.idle;
         for (i, path) in paths.iter().enumerate() {
@@ -664,9 +679,39 @@ impl Player {
         }
     }
 
+    /// Plays an IPTV channel, titled with its name.
+    pub fn open_channel(&mut self, url: &str, name: &str) {
+        self.save_position();
+        if !self.channel {
+            self.channel = true;
+            for name in RESUME_OPTIONS {
+                self.set_string(name, "no");
+            }
+        }
+        self.set_string("force-media-title", name);
+        self.run(&["loadfile", url, "replace"]);
+        self.set_paused(false);
+    }
+
+    /// Back to files: their own titles, and resuming as the settings say.
+    fn leave_channels(&mut self) {
+        if std::mem::take(&mut self.channel) {
+            self.set_string("force-media-title", "");
+            for (name, value) in self.resume_options.clone() {
+                self.set_string(name, &value);
+            }
+        }
+    }
+
+    fn set_string(&self, name: &str, value: &str) {
+        if let Err(err) = self.mpv.set_property_string(name, value) {
+            eprintln!("inari: {err:#}");
+        }
+    }
+
     /// Records the current position so the file resumes there next time.
     pub fn save_position(&self) {
-        if self.has_file && !self.state.idle && !self.state.is_live() {
+        if self.has_file && !self.state.idle && !self.channel && !self.state.is_live() {
             self.run(&["write-watch-later-config"]);
         }
     }
@@ -824,6 +869,13 @@ impl Player {
     /// auto-load preferences take effect from the next file.
     pub fn apply_options(&mut self, options: &[(&'static str, String)]) {
         for (name, value) in options {
+            if RESUME_OPTIONS.contains(name) {
+                self.resume_options.retain(|(n, _)| n != name);
+                self.resume_options.push((name, value.clone()));
+                if self.channel {
+                    continue;
+                }
+            }
             if let Err(err) =
                 self.mpv.set_property_string(name, output_option(self.embedded, name, value))
             {

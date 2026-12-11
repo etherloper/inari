@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use crate::net::curl;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -157,18 +159,6 @@ fn find_installer(release: &Value) -> Option<Installer> {
                 .map(str::to_ascii_lowercase),
         })
     })
-}
-
-fn curl() -> Command {
-    let mut command = Command::new("curl");
-    #[cfg(windows)]
-    {
-        // Release builds have no console; don't flash one up for curl.
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
 }
 
 /// The newest release, or None when there are no releases.

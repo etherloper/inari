@@ -505,11 +505,17 @@ impl PlayerView {
     /// bottom over a rising shadow.
     fn bottom_bar(&self, state: &PlayerState, window: &Window, cx: &mut Context<Self>) -> Div {
         let fullscreen = window.is_fullscreen();
-        let has_playlist = state.playlist.len() > 1;
+        let has_playlist = state.playlist.len() > 1 || self.tv.is_some();
         let duration = state.duration.unwrap_or(0.0);
         let position =
             self.seek_preview.map_or(state.position.unwrap_or(0.0), |f| f64::from(f) * duration);
-        let chapter = state.chapter_at(position).and_then(|c| c.title.clone());
+        // On TV, what's on stands where the chapter would.
+        let tv = self.tv.is_some();
+        let chapter = if tv {
+            self.tv_now_playing()
+        } else {
+            state.chapter_at(position).and_then(|c| c.title.clone())
+        };
         let title = state.media_title.clone().unwrap_or_default();
         let chapters_open =
             self.panel == Panel::Tracks && self.settings_page == SettingsPage::Chapters;
@@ -536,8 +542,12 @@ impl PlayerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().min_w_0().truncate().child(chapter))
                     .child(icon(Icon::ChevronRight, 14.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_settings_page(SettingsPage::Chapters, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if tv {
+                            this.show_current_schedule(cx);
+                        } else {
+                            this.toggle_settings_page(SettingsPage::Chapters, cx)
+                        }
                     }))
             }))
             .child(
@@ -563,6 +573,12 @@ impl PlayerView {
                 glass_button("tracks", Icon::Settings, GLASS_BUTTON, self.panel == Panel::Tracks)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Tracks, cx))),
             )
+            .when(self.tv.is_some(), |el| {
+                el.child(
+                    glass_button("guide", Icon::Guide, GLASS_BUTTON, false)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_guide(window, cx))),
+                )
+            })
             .when(has_playlist, |el| {
                 el.child(
                     glass_button(
@@ -640,9 +656,10 @@ impl PlayerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        // Settings open on the right; the playlist on the left.
+        // Settings open on the right; the playlist and channels on the left.
         let (left, right) = match self.panel {
             Panel::Preferences => (0.0, super::prefs::PANE_WIDTH),
+            Panel::Playlist if self.tv.is_some() => (super::tv::CHANNELS_WIDTH, 0.0),
             Panel::Playlist => (super::view::PLAYLIST_WIDTH, 0.0),
             _ => (0.0, 0.0),
         };

@@ -9,10 +9,14 @@ repository = "https://github.com/etherloper/inari"
 
 [dependencies]
 anyhow = "1.0.105"
+# Gzipped programme guides.
+flate2 = "1.1"
 futures = "0.3"
 gpui = "0.2.2"
 image = { version = "0.25", default-features = false }
 libloading = "0.9.1"
+# Programme guides (XMLTV).
+quick-xml = "0.41"
 serde_json = "1"
 sha2 = "0.10"
 smallvec = "1.16.6"
@@ -21,7 +25,15 @@ unicode-segmentation = "1.13"
 # mpv draws into a child window of the GPUI window on Windows (src/video_host.rs).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The local time zone, for programme times.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The frosted controls need a one-line fix to GPUI's alpha blending on Windows
 # (vendor/gpui/INARI_PATCH.md).
