@@ -129,6 +129,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     .chain(text_field::key_bindings())
     .chain(tv::key_bindings())
     .chain(tv::guide::key_bindings())
+    .chain(open_dialog::key_bindings())
     .collect()
 }
 
@@ -632,7 +633,8 @@ impl PlayerView {
         // A single playlist may be a list of TV channels: read it first.
         if let [playlist] = media.as_slice()
             && !append
-            && crate::iptv::is_playlist(&playlist.to_string_lossy())
+            && (crate::iptv::is_playlist(&playlist.to_string_lossy())
+                || crate::xtream::Account::from_url(&playlist.to_string_lossy()).is_some())
         {
             self.load_playlist(playlist.clone(), cx);
             return;

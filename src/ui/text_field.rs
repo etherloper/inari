@@ -87,7 +87,6 @@ impl TextField {
     }
 
     /// Shows dots for the text, as for a password.
-    #[allow(dead_code)] // Nothing asks for a password yet.
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self

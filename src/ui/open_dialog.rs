@@ -1,44 +1,101 @@
-//! The Open dialog: a link to a video, a stream or a playlist.
+//! The Open dialog: a link (a video, a stream, a playlist) or an Xtream
+//! Codes account to sign in to.
 
 use std::path::PathBuf;
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgba,
+    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, actions,
+    div, prelude::FluentBuilder, px, rgba,
 };
 
 use super::text_field::TextField;
 use super::{CancelUrl, ConfirmUrl, Panel, PlayerView, is_url, media_target, theme};
+use crate::xtream::Account;
+
+actions!(open_dialog, [NextField, PrevField]);
+
+pub(super) fn key_bindings() -> Vec<gpui::KeyBinding> {
+    let ctx = Some(super::DIALOG_CONTEXT);
+    vec![
+        gpui::KeyBinding::new("tab", NextField, ctx),
+        gpui::KeyBinding::new("shift-tab", PrevField, ctx),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Link,
+    Xtream,
+}
 
 pub(super) struct OpenDialog {
+    tab: Tab,
     link: Entity<TextField>,
+    server: Entity<TextField>,
+    username: Entity<TextField>,
+    password: Entity<TextField>,
 }
 
 impl OpenDialog {
-    /// What Open would open, if there's enough typed.
+    fn fields(&self) -> Vec<&Entity<TextField>> {
+        match self.tab {
+            Tab::Link => vec![&self.link],
+            Tab::Xtream => vec![&self.server, &self.username, &self.password],
+        }
+    }
+
+    fn account(&self, cx: &gpui::App) -> Option<Account> {
+        Account::new(
+            self.server.read(cx).text(),
+            self.username.read(cx).text(),
+            self.password.read(cx).text(),
+        )
+    }
+
+    /// What Open would open, if the form is filled in enough.
     fn target(&self, cx: &gpui::App) -> Option<PathBuf> {
-        media_target(self.link.read(cx).text())
+        match self.tab {
+            Tab::Link => media_target(self.link.read(cx).text()),
+            Tab::Xtream => self.account(cx).map(|a| PathBuf::from(a.url())),
+        }
     }
 }
 
 impl PlayerView {
-    /// Opens the Open dialog, with a link from the clipboard filled in.
+    /// Opens the Open dialog, with a link from the clipboard filled in, and
+    /// the account playing (if any) on the Xtream tab.
     pub(super) fn open_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let account = self.tv_source().and_then(Account::from_url);
+        let field = |placeholder: &'static str, text: Option<String>, cx: &mut Context<Self>| {
+            let field = cx.new(|cx| {
+                let mut field = TextField::new(placeholder, cx);
+                if let Some(text) = text {
+                    field.set_text(text, cx);
+                }
+                field
+            });
+            // The Open button follows what's typed.
+            cx.observe(&field, |_, _, cx| cx.notify()).detach();
+            field
+        };
         let link_text =
             clipboard.as_deref().map(str::trim).filter(|t| is_url(t)).map(str::to_owned);
-        let link = cx.new(|cx| {
-            let mut field = TextField::new("https://example.com/stream.m3u8", cx);
-            if let Some(text) = link_text {
-                field.set_text(text, cx);
+        let link = field("https://example.com/stream.m3u8", link_text, cx);
+        let server =
+            field("http://provider.example:8080", account.as_ref().map(|a| a.server.clone()), cx);
+        let username = field("Username", account.as_ref().map(|a| a.username.clone()), cx);
+        let password = cx.new(|cx| {
+            let mut field = TextField::new("Password", cx).masked();
+            if let Some(account) = account.as_ref() {
+                field.set_text(account.password.clone(), cx);
             }
             field
         });
-        // The Open button follows what's typed.
-        cx.observe(&link, |_, _, cx| cx.notify()).detach();
+        cx.observe(&password, |_, _, cx| cx.notify()).detach();
         window.focus(&link.read(cx).focus_handle(cx));
-        self.open_dialog = Some(OpenDialog { link });
+        self.open_dialog = Some(OpenDialog { tab: Tab::Link, link, server, username, password });
         self.panel = Panel::None;
         cx.notify();
     }
@@ -52,17 +109,102 @@ impl PlayerView {
 
     pub(super) fn confirm_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.open_dialog.as_ref() else { return };
-        let Some(target) = dialog.target(cx) else { return };
-
+        let Some(target) = dialog.target(cx) else {
+            // Enter on an unfinished sign-in moves on to the next field.
+            if dialog.tab == Tab::Xtream {
+                self.step_field(1, window, cx);
+            }
+            return;
+        };
         self.close_url_dialog(window, cx);
         self.open_paths(vec![target], false, cx);
+    }
+
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.open_dialog.as_mut() else { return };
+        dialog.tab = tab;
+        // Start where there's something to type.
+        let first = dialog
+            .fields()
+            .into_iter()
+            .find(|f| f.read(cx).text().is_empty())
+            .or_else(|| dialog.fields().first().copied())
+            .cloned();
+        if let Some(field) = first {
+            window.focus(&field.read(cx).focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    fn step_field(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.open_dialog.as_ref() else { return };
+        let fields = dialog.fields();
+        let focused =
+            fields.iter().position(|f| f.read(cx).focus_handle(cx).is_focused(window)).unwrap_or(0);
+        let next = (focused as isize + delta).rem_euclid(fields.len() as isize) as usize;
+        let handle = fields[next].read(cx).focus_handle(cx);
+        window.focus(&handle);
     }
 
     pub(super) fn url_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.open_dialog.as_ref()?;
         let ready = dialog.target(cx).is_some();
-        let note = "A video link, a live stream (.m3u8), or a playlist of channels (.m3u).";
-        let form = div().child(dialog.link.clone());
+        let tab = dialog.tab;
+
+        let tab_button = |id: &'static str, label: &'static str, this_tab: Tab| {
+            let selected = tab == this_tab;
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(6.))
+                .flex()
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .when(selected, |el| el.bg(rgba(0xffffff26)))
+                .when(!selected, |el| {
+                    el.text_color(theme::text_muted()).hover(|s| s.text_color(theme::text()))
+                })
+                .child(label)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_tab(this_tab, window, cx)),
+                )
+        };
+        let tabs = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(px(10.))
+            .bg(rgba(0xffffff0f))
+            .child(tab_button("tab-link", "Link", Tab::Link))
+            .child(tab_button("tab-xtream", "Xtream account", Tab::Xtream));
+
+        let labelled = |label: &'static str, field: &Entity<TextField>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_xs().text_color(theme::text_muted()).child(label))
+                .child(field.clone())
+        };
+        let (note, form) = match tab {
+            Tab::Link => (
+                "A video link, a live stream (.m3u8), or a playlist of channels (.m3u).",
+                div().child(dialog.link.clone()),
+            ),
+            Tab::Xtream => (
+                "Sign in with the details from your IPTV provider.",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(labelled("Server", &dialog.server))
+                    .child(labelled("Username", &dialog.username))
+                    .child(labelled("Password", &dialog.password)),
+            ),
+        };
 
         let button = |id: &'static str, label: &'static str| {
             div()
@@ -73,7 +215,7 @@ impl PlayerView {
                 .font_weight(FontWeight::MEDIUM)
                 .child(label)
         };
-        let open_label = "Open";
+        let open_label = if tab == Tab::Xtream { "Sign In" } else { "Open" };
 
         let card = div()
             .id("url-dialog")
@@ -81,6 +223,12 @@ impl PlayerView {
             .on_action(cx.listener(|this, _: &ConfirmUrl, window, cx| this.confirm_url(window, cx)))
             .on_action(
                 cx.listener(|this, _: &CancelUrl, window, cx| this.close_url_dialog(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextField, window, cx| this.step_field(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevField, window, cx| this.step_field(-1, window, cx)),
             )
             // Clicks inside stay inside, away from the scrim and the player.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -97,6 +245,7 @@ impl PlayerView {
             .border_color(rgba(0xffffff26))
             .shadow(theme::menu_shadow())
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Open"))
+            .child(tabs)
             .child(div().text_color(theme::text_muted()).child(note))
             .child(form)
             .child(

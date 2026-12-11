@@ -14,6 +14,7 @@ mod update;
 mod video;
 #[cfg(windows)]
 mod video_host;
+mod xtream;
 
 use std::path::PathBuf;
 

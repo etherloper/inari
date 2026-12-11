@@ -23,6 +23,7 @@ use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
 use crate::epg::{self, Guide, Programme};
 use crate::iptv::{self, Channel, ChannelList};
+use crate::xtream::{self, Account};
 use crate::{net, storage};
 
 pub(super) mod guide;
@@ -121,7 +122,16 @@ impl Tv {
 }
 
 /// Reads a playlist: a channel list, or None for mpv to play as it is.
+/// Xtream accounts are asked through their API; a `get.php` link whose
+/// server turns out not to speak it is read as the playlist it also is.
 fn read_playlist(source: &str) -> Result<Option<ChannelList>> {
+    if let Some(account) = Account::from_url(source) {
+        match xtream::load(&account) {
+            Ok(list) => return Ok(Some(list).filter(|l| !l.channels.is_empty())),
+            Err(err) if source.contains("/player_api.php") => return Err(err),
+            Err(err) => eprintln!("inari: not an Xtream server ({err:#}); reading the playlist"),
+        }
+    }
     let text = if crate::player::is_url(source) {
         let cache = net::cache_path("playlists", source, "m3u")
             .ok_or_else(|| anyhow!("no cache folder"))?;
@@ -214,7 +224,11 @@ impl PlayerView {
                     }
                     Err(err) => {
                         this.finish_opening(cx);
-                        let title = "Couldn't load the playlist";
+                        let title = if Account::from_url(&source).is_some() {
+                            "Couldn't sign in"
+                        } else {
+                            "Couldn't load the playlist"
+                        };
                         this.show_osd(
                             Osd::new(Icon::Alert, title).value(format!("{err:#}")).error(),
                             cx,

@@ -19,6 +19,10 @@ pub(super) const PLAYLIST_WIDTH: f32 = 320.0;
 /// link's host.
 fn recent_label(path: &std::path::Path) -> (Icon, String, String) {
     let text = path.to_string_lossy();
+    if let Some(account) = crate::xtream::Account::from_url(&text) {
+        let who = format!("Xtream account · {}", account.username);
+        return (Icon::Tv, account.host().to_owned(), who);
+    }
     if is_url(&text) {
         let (_, rest) = text.split_once("://").unwrap_or_default();
         let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
