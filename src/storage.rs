@@ -42,7 +42,8 @@ pub fn load_recent() -> Vec<PathBuf> {
             .lines()
             .filter(|l| !l.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.exists())
+            // Links are kept; files that have since gone are dropped.
+            .filter(|p| crate::player::is_url(&p.to_string_lossy()) || p.exists())
             .collect(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => {

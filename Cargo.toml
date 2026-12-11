@@ -16,6 +16,7 @@ libloading = "0.9.1"
 serde_json = "1"
 sha2 = "0.10"
 smallvec = "1.16.6"
+unicode-segmentation = "1.13"
 
 # mpv draws into a child window of the GPUI window on Windows (src/video_host.rs).
 [target.'cfg(windows)'.dependencies]

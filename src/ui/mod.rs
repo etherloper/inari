@@ -3,9 +3,11 @@
 
 mod dock;
 mod hold;
+mod open_dialog;
 mod osd;
 mod panels;
 mod prefs;
+mod text_field;
 mod theme;
 mod titlebar;
 mod view;
@@ -25,7 +27,7 @@ use gpui::{
 use smallvec::smallvec;
 
 use crate::assets::Icon;
-use crate::player::{Notice, Player, PlayerConfig, TrackKind, VideoTarget, format_time};
+use crate::player::{Notice, Player, PlayerConfig, TrackKind, VideoTarget, format_time, is_url};
 use crate::settings::Settings;
 use crate::storage;
 use crate::video::Frame;
@@ -48,6 +50,10 @@ actions!(
         SpeedDown,
         SpeedReset,
         OpenFile,
+        OpenUrl,
+        PasteUrl,
+        ConfirmUrl,
+        CancelUrl,
         NextFile,
         PrevFile,
         CycleSubtitle,
@@ -68,6 +74,11 @@ actions!(
 );
 
 const CONTEXT: &str = "Player";
+/// The Open URL dialog's key context. While it's up the player takes
+/// `DIALOG_CONTEXT_ROOT` instead of `CONTEXT`: its single-key shortcuts
+/// would otherwise swallow what's typed.
+const DIALOG_CONTEXT: &str = "UrlDialog";
+const DIALOG_CONTEXT_ROOT: &str = "PlayerUnderDialog";
 
 /// mpv-style defaults. "secondary" is Cmd on macOS and Ctrl elsewhere.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -89,6 +100,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("[", SpeedDown, ctx),
         KeyBinding::new("backspace", SpeedReset, ctx),
         KeyBinding::new("secondary-o", OpenFile, ctx),
+        KeyBinding::new("secondary-u", OpenUrl, ctx),
+        KeyBinding::new("secondary-v", PasteUrl, ctx),
         KeyBinding::new("pagedown", NextFile, ctx),
         KeyBinding::new("pageup", PrevFile, ctx),
         KeyBinding::new("j", CycleSubtitle, ctx),
@@ -105,7 +118,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("s", Screenshot, ctx),
         KeyBinding::new("secondary-q", Quit, ctx),
         KeyBinding::new("secondary-,", OpenSettings, ctx),
+        KeyBinding::new("enter", ConfirmUrl, Some(DIALOG_CONTEXT)),
+        KeyBinding::new("escape", CancelUrl, Some(DIALOG_CONTEXT)),
     ]
+    .into_iter()
+    .chain(text_field::key_bindings())
+    .collect()
 }
 
 /// How long the controls stay up without mouse movement (a setting).
@@ -244,6 +262,8 @@ pub struct PlayerView {
     hold_epoch: u64,
     hold_ended_at: Option<Instant>,
     recent: Vec<PathBuf>,
+    /// The Open URL dialog's address field, while the dialog is up.
+    open_dialog: Option<open_dialog::OpenDialog>,
     scroll_accumulator: f32,
     resize_to_video: bool,
     /// The settings-driven mpv options last applied, so a change only
@@ -379,6 +399,7 @@ impl PlayerView {
             hold_ended_at: None,
             osd_task: None,
             recent: if settings.remember_recent { storage::load_recent() } else { Vec::new() },
+            open_dialog: None,
             scroll_accumulator: 0.0,
             resize_to_video: false,
             applied_options,
@@ -470,8 +491,9 @@ impl PlayerView {
                 self.finish_opening(cx);
                 let path = self.state().and_then(|s| s.path.clone());
                 if let Some(path) = path {
+                    let streamed = is_url(&path);
                     let path = PathBuf::from(path);
-                    if path.exists() && cx.global::<Settings>().remember_recent {
+                    if (streamed || path.exists()) && cx.global::<Settings>().remember_recent {
                         storage::push_recent(&mut self.recent, &path);
                     }
                 }
@@ -584,16 +606,13 @@ impl PlayerView {
         let Some(player) = self.player.as_mut() else { return };
         let (subtitles, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_subtitle(p));
         if !media.is_empty() {
-            if player.state.idle {
-                self.opening = true;
-                // In case mpv never reports back, don't stay dark forever.
-                self.opening_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(OPENING_TIMEOUT).await;
-                    let _ = this.update(cx, |this, cx| this.finish_opening(cx));
-                }));
-            }
+            let idle = player.state.idle;
             player.open(&media, append);
+            if idle {
+                self.begin_opening(cx);
+            }
         }
+        let Some(player) = self.player.as_mut() else { return };
         // Dropping a subtitle file onto a playing video loads it, like IINA.
         if !player.state.idle {
             for sub in &subtitles {
@@ -602,6 +621,17 @@ impl PlayerView {
         }
         self.show_controls(cx);
         cx.notify();
+    }
+
+    /// Keeps the window dark while the first file loads, rather than
+    /// flashing the welcome screen.
+    fn begin_opening(&mut self, cx: &mut Context<Self>) {
+        self.opening = true;
+        // In case mpv never reports back, don't stay dark forever.
+        self.opening_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OPENING_TIMEOUT).await;
+            let _ = this.update(cx, |this, cx| this.finish_opening(cx));
+        }));
     }
 
     fn prompt_open(&mut self, append: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -617,6 +647,15 @@ impl PlayerView {
             }
         })
         .detach();
+    }
+
+    /// Ctrl+V over the player opens a link or a file path on the clipboard.
+    fn paste_url(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        let text = text.trim().trim_matches('"');
+        if is_url(text) || std::path::Path::new(text).is_file() {
+            self.open_paths(vec![PathBuf::from(text)], false, cx);
+        }
     }
 
     fn prompt_subtitle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -919,6 +958,10 @@ impl PlayerView {
             .on_action(
                 cx.listener(|this, _: &OpenFile, window, cx| this.prompt_open(false, window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &OpenUrl, window, cx| this.open_url_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PasteUrl, _, cx| this.paste_url(cx)))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| {
                 this.with_player(cx, |p| {
                     p.playlist_next();
@@ -981,6 +1024,21 @@ impl PlayerView {
                 this.shutdown();
                 cx.quit();
             }))
+    }
+}
+
+/// What the Open URL dialog's text opens: a link as it is, a file path that
+/// exists, or a bare address ("example.com/live.m3u8") as https.
+fn media_target(text: &str) -> Option<PathBuf> {
+    let text = text.trim().trim_matches('"');
+    if text.is_empty() {
+        None
+    } else if is_url(text) || std::path::Path::new(text).exists() {
+        Some(PathBuf::from(text))
+    } else if text.contains('.') && !text.contains(char::is_whitespace) {
+        Some(PathBuf::from(format!("https://{text}")))
+    } else {
+        None
     }
 }
 
@@ -1113,6 +1171,18 @@ pub fn open_window(initial_paths: Vec<PathBuf>, cx: &mut App) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_dialog_targets() {
+        let target = |text| media_target(text).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            target(" https://a.example/x.m3u8 ").as_deref(),
+            Some("https://a.example/x.m3u8")
+        );
+        assert_eq!(target("a.example/live.m3u8").as_deref(), Some("https://a.example/live.m3u8"));
+        assert_eq!(target(""), None);
+        assert_eq!(target("not a link"), None);
+    }
 
     #[test]
     fn recognises_subtitles() {

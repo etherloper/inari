@@ -50,6 +50,7 @@ icons! {
     Headphones => "headphones",
     Info => "info",
     Keyboard => "keyboard",
+    Link => "link",
     Minus => "minus",
     Mouse => "mouse",
     Music => "music",

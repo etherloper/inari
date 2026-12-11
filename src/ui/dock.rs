@@ -417,7 +417,19 @@ impl PlayerView {
 
     /// The time under the seek bar's right end: the length, or the time left
     /// when that's turned on. Clicking flips it.
-    fn end_time(&self, shown: f64, duration: f64, cx: &mut Context<Self>) -> impl IntoElement {
+    fn end_time(&self, shown: f64, state: &PlayerState, cx: &mut Context<Self>) -> AnyElement {
+        if state.is_live() {
+            // A live stream has no end: a dot and "Live" stand in for it.
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(div().size(px(6.)).rounded_full().bg(theme::text()))
+                .child("Live")
+                .into_any_element();
+        }
+        let duration = state.duration.unwrap_or(0.0);
         let label = if self.show_remaining && duration > 0.0 {
             format!("−{}", format_time(duration - shown))
         } else {
@@ -437,6 +449,7 @@ impl PlayerView {
                 this.show_remaining = !this.show_remaining;
                 cx.notify();
             }))
+            .into_any_element()
     }
 
     /// Play or pause in the middle of the picture, with buttons either side
@@ -580,7 +593,7 @@ impl PlayerView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgba(0xffffffcc))
             .child(format_time(position))
-            .child(self.end_time(position, duration, cx));
+            .child(self.end_time(position, state, cx));
 
         div()
             .absolute()
@@ -627,17 +640,18 @@ impl PlayerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let sidebar = match self.panel {
-            Panel::Preferences => super::prefs::PANE_WIDTH,
-            Panel::Playlist => super::view::PLAYLIST_WIDTH,
-            _ => 0.0,
+        // Settings open on the right; the playlist on the left.
+        let (left, right) = match self.panel {
+            Panel::Preferences => (0.0, super::prefs::PANE_WIDTH),
+            Panel::Playlist => (super::view::PLAYLIST_WIDTH, 0.0),
+            _ => (0.0, 0.0),
         };
         div()
             .absolute()
             .top_0()
             .bottom_0()
-            .left_0()
-            .right(px(sidebar))
+            .left(px(left))
+            .right(px(right))
             // Keeps the white controls legible over bright video.
             .bg(rgba(0x00000040))
             .child(self.transport(state, cx))

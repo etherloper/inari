@@ -241,8 +241,16 @@ impl PlayerState {
     pub fn progress(&self) -> f32 {
         match (self.position, self.duration) {
             (Some(pos), Some(dur)) if dur > 0.0 => (pos / dur).clamp(0.0, 1.0) as f32,
+            // A live stream is always at its edge.
+            _ if self.is_live() => 1.0,
             _ => 0.0,
         }
+    }
+
+    /// Playing something with no length: a live stream. A file's length is
+    /// known by the time it starts playing.
+    pub fn is_live(&self) -> bool {
+        !self.idle && self.position.is_some() && self.duration.is_none_or(|d| d <= 0.0)
     }
 }
 
@@ -658,7 +666,7 @@ impl Player {
 
     /// Records the current position so the file resumes there next time.
     pub fn save_position(&self) {
-        if self.has_file && !self.state.idle {
+        if self.has_file && !self.state.idle && !self.state.is_live() {
             self.run(&["write-watch-later-config"]);
         }
     }
@@ -922,6 +930,17 @@ pub fn chapter_segments(chapters: &[Chapter], duration: f64) -> Vec<(f32, f32)> 
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
+/// Whether `text` is a link mpv streams (https://, rtmp://, …) rather than
+/// a file path. A drive letter ("C:\") is too short to be a scheme.
+pub fn is_url(text: &str) -> bool {
+    text.split_once("://").is_some_and(|(scheme, rest)| {
+        scheme.len() > 1
+            && !rest.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 pub fn format_time(seconds: f64) -> String {
     let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
@@ -1055,6 +1074,28 @@ mod tests {
         state.position = Some(30.0);
         state.duration = Some(120.0);
         assert!((state.progress() - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn live_streams_have_no_length() {
+        let mut state = PlayerState { idle: false, ..PlayerState::default() };
+        assert!(!state.is_live(), "not playing yet");
+        state.position = Some(12.0);
+        assert!(state.is_live());
+        assert_eq!(state.progress(), 1.0);
+        state.duration = Some(60.0);
+        assert!(!state.is_live());
+    }
+
+    #[test]
+    fn recognises_urls() {
+        assert!(is_url("https://example.com/live/index.m3u8"));
+        assert!(is_url("rtmp://example.com/app/stream"));
+        assert!(is_url("hls+https://example.com/a"));
+        assert!(!is_url(r"C:\Videos\movie.mkv"));
+        assert!(!is_url("C://Videos/movie.mkv"));
+        assert!(!is_url("movie.m3u8"));
+        assert!(!is_url("https://"));
     }
 
     fn chapters(times: &[f64]) -> Vec<Chapter> {

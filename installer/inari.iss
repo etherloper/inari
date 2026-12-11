@@ -88,6 +88,9 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\shell\open\command";
 {#VideoExt(".mpeg")}
 {#VideoExt(".ogv")}
 {#VideoExt(".3gp")}
+; Playlists and live-stream (HLS) playlists.
+{#VideoExt(".m3u")}
+{#VideoExt(".m3u8")}
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent

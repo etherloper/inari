@@ -10,10 +10,28 @@ use gpui::{
 
 use super::{Panel, PlayerView, theme};
 use crate::assets::Icon;
-use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, TrackKind, sub_margin_for_overlay};
+use crate::player::{DEFAULT_SUB_MARGIN, PlayerState, TrackKind, is_url, sub_margin_for_overlay};
 use crate::settings::ScrollAction;
 
 pub(super) const PLAYLIST_WIDTH: f32 = 320.0;
+
+/// A recent entry's icon, name and second line: a file's folder, or a
+/// link's host.
+fn recent_label(path: &std::path::Path) -> (Icon, String, String) {
+    let text = path.to_string_lossy();
+    if is_url(&text) {
+        let (_, rest) = text.split_once("://").unwrap_or_default();
+        let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let tail = tail.split(['?', '#']).next().unwrap_or_default();
+        let name = tail.rsplit('/').find(|s| !s.is_empty()).unwrap_or(host);
+        return (Icon::Link, name.to_owned(), host.to_owned());
+    }
+    let name = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    (Icon::Film, name, folder)
+}
 
 pub(super) fn icon(icon: Icon, size: f32) -> impl IntoElement {
     svg().path(icon.path()).size(px(size)).flex_none().text_color(theme::text())
@@ -108,10 +126,7 @@ impl PlayerView {
 
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let recent = self.recent.iter().take(6).enumerate().map(|(i, path)| {
-            let name = path
-                .file_name()
-                .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let (glyph, name, folder) = recent_label(path);
             let target = path.clone();
             div()
                 .id(ElementId::named_usize("recent", i))
@@ -123,7 +138,7 @@ impl PlayerView {
                 .rounded(px(8.))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::hover()))
-                .child(icon(Icon::Film, 16.))
+                .child(icon(glyph, 16.))
                 .child(div().flex().flex_col().min_w_0().child(div().truncate().child(name)).child(
                     div().truncate().text_xs().text_color(theme::text_muted()).child(folder),
                 ))
@@ -160,7 +175,7 @@ impl PlayerView {
                             .child(
                                 div()
                                     .text_color(theme::text_muted())
-                                    .child("Drop a video here, or open one to start watching."),
+                                    .child("Drop a video here, or open a file or a link."),
                             ),
                     )
                     .child(
@@ -188,6 +203,26 @@ impl PlayerView {
                                     ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.prompt_open(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("open-url")
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .bg(theme::hover())
+                                    .hover(|s| s.bg(theme::pressed()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(icon(Icon::Link, 16.))
+                                    .child("Open URL…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_url_dialog(window, cx)
                                     })),
                             )
                             .child(
@@ -443,9 +478,11 @@ impl Render for PlayerView {
             player.set_sub_margin(margin);
         }
 
+        let typing = self.open_dialog.is_some();
         let root = div()
             .id("player")
-            .key_context(super::CONTEXT)
+            // While the Open URL dialog is up, typing goes to its field.
+            .key_context(if typing { super::DIALOG_CONTEXT_ROOT } else { super::CONTEXT })
             .track_focus(&self.focus)
             .size_full()
             .relative()
@@ -550,6 +587,7 @@ impl Render for PlayerView {
                 el.child(self.preferences_pane(window, cx))
             })
             .children(self.drag_tracker(cx))
+            .children(self.url_dialog(cx))
             .children(title_bar)
     }
 }

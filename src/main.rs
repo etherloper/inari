@@ -33,7 +33,13 @@ fn main() {
                     MenuItem::action("Quit Inari", ui::Quit),
                 ],
             },
-            Menu { name: "File".into(), items: vec![MenuItem::action("Open…", ui::OpenFile)] },
+            Menu {
+                name: "File".into(),
+                items: vec![
+                    MenuItem::action("Open…", ui::OpenFile),
+                    MenuItem::action("Open URL…", ui::OpenUrl),
+                ],
+            },
             Menu {
                 name: "Playback".into(),
                 items: vec![
