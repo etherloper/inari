@@ -194,6 +194,15 @@ pub struct PlayerState {
     pub chapters: Vec<Chapter>,
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_pos: Option<usize>,
+    /// What of a stream is buffered and can be sought within, as (start,
+    /// end) in stream time.
+    pub seekable: Option<(f64, f64)>,
+    /// The length keeps growing, as a live HLS stream's does while its
+    /// playlist is refreshed.
+    pub growing: bool,
+    /// How far the live edge runs ahead of playback, measured when the
+    /// viewer left it (by seeking back or pausing). None while watching live.
+    pub live_lag: Option<f64>,
 }
 
 impl Default for PlayerState {
@@ -220,6 +229,9 @@ impl Default for PlayerState {
             chapters: Vec::new(),
             playlist: Vec::new(),
             playlist_pos: None,
+            seekable: None,
+            growing: false,
+            live_lag: None,
         }
     }
 }
@@ -239,18 +251,52 @@ impl PlayerState {
     }
 
     pub fn progress(&self) -> f32 {
+        if self.is_live() {
+            return match (self.live_window(), self.position) {
+                (Some((start, edge)), Some(pos)) if self.live_lag.is_some() => {
+                    ((pos - start) / (edge - start)).clamp(0.0, 1.0) as f32
+                }
+                // Watching live: at the edge.
+                _ => 1.0,
+            };
+        }
         match (self.position, self.duration) {
             (Some(pos), Some(dur)) if dur > 0.0 => (pos / dur).clamp(0.0, 1.0) as f32,
-            // A live stream is always at its edge.
-            _ if self.is_live() => 1.0,
             _ => 0.0,
         }
     }
 
-    /// Playing something with no length: a live stream. A file's length is
-    /// known by the time it starts playing.
+    /// The stretch of a live stream that can be gone back over, as (start,
+    /// live edge) in stream time, once it's long enough to be worth showing.
+    /// The edge is where playback sits when watching live, a little behind
+    /// the newest data mpv has fetched.
+    pub fn live_window(&self) -> Option<(f64, f64)> {
+        if !self.is_live() {
+            return None;
+        }
+        let (start, end) = self.seekable?;
+        let lag = match self.live_lag {
+            Some(lag) => lag,
+            None => (end - self.position?).max(0.0),
+        };
+        let edge = (end - lag).max(start);
+        (edge - start >= LIVE_WINDOW_MIN).then_some((start, edge))
+    }
+
+    /// How far behind live playback is, in seconds: 0 when watching live.
+    pub fn behind_live(&self) -> f64 {
+        match (self.live_lag, self.seekable, self.position) {
+            (Some(lag), Some((_, end)), Some(pos)) => (end - pos - lag).max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Playing a live stream: one with no length, or one whose length keeps
+    /// growing. A file's length is known by the time it starts playing.
     pub fn is_live(&self) -> bool {
-        !self.idle && self.position.is_some() && self.duration.is_none_or(|d| d <= 0.0)
+        !self.idle
+            && self.position.is_some()
+            && (self.growing || self.duration.is_none_or(|d| d <= 0.0))
     }
 }
 
@@ -286,6 +332,7 @@ enum Prop {
     AudioDelay,
     SubVisibility,
     VoConfigured,
+    CacheState,
 }
 
 const OBSERVED: &[(Prop, &str, Format)] = &[
@@ -309,7 +356,13 @@ const OBSERVED: &[(Prop, &str, Format)] = &[
     (Prop::AudioDelay, "audio-delay", Format::Double),
     (Prop::SubVisibility, "sub-visibility", Format::Flag),
     (Prop::VoConfigured, "vo-configured", Format::Flag),
+    (Prop::CacheState, "demuxer-cache-state", Format::None),
 ];
+
+/// A live stream's seek bar appears once this much can be gone back over.
+const LIVE_WINDOW_MIN: f64 = 10.0;
+/// Within this of the live edge counts as live.
+pub const LIVE_SLACK: f64 = 2.0;
 
 pub const VOLUME_MAX: f64 = 130.0;
 pub const SPEED_STEPS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
@@ -333,6 +386,8 @@ pub struct Player {
     channel: bool,
     /// The settings' resume options, held back while a channel plays.
     resume_options: Vec<(&'static str, String)>,
+    /// How many times the length has grown while playing.
+    duration_growth: u8,
 }
 
 /// The options that make files resume where they were left.
@@ -401,6 +456,9 @@ impl Player {
             ("ytdl", "no"),
             ("terminal", "no"),
             ("screenshot-directory", "~~desktop/"),
+            // Keep a few minutes of a live stream to go back over (mpv's
+            // default is 50 MiB).
+            ("demuxer-max-back-bytes", "256MiB"),
         ];
         let embedded = matches!(target, VideoTarget::Window(_));
         let wid = match &target {
@@ -452,6 +510,7 @@ impl Player {
             sub_margin: None,
             rotation: 0,
             embedded,
+            duration_growth: 0,
             channel: false,
             resume_options: config
                 .options
@@ -483,6 +542,10 @@ impl Player {
                 }
                 Event::StartFile => {
                     self.has_file = true;
+                    self.state.seekable = None;
+                    self.state.live_lag = None;
+                    self.state.growing = false;
+                    self.duration_growth = 0;
                     notices.push(Notice::StartFile);
                 }
                 Event::FileLoaded => notices.push(Notice::FileLoaded),
@@ -515,6 +578,10 @@ impl Player {
                 return None;
             }
             Prop::Width | Prop::Height => return self.refresh_video_size(),
+            Prop::CacheState => {
+                self.state.seekable = self.read_seekable();
+                return None;
+            }
             _ => {}
         }
         let state = &mut self.state;
@@ -529,7 +596,18 @@ impl Player {
         };
         match prop {
             Prop::TimePos => state.position = double(&value),
-            Prop::Duration => state.duration = double(&value),
+            Prop::Duration => {
+                let old = state.duration;
+                state.duration = double(&value);
+                if let (Some(old), Some(new)) = (old, state.duration)
+                    && new > old + 1.0
+                {
+                    // Once could be a better guess at a file's length;
+                    // again is a live stream moving on.
+                    self.duration_growth += 1;
+                    state.growing |= self.duration_growth >= 2;
+                }
+            }
             Prop::Pause => state.paused = flag(&value),
             Prop::Volume => state.volume = double(&value).unwrap_or(state.volume),
             Prop::Mute => state.muted = flag(&value),
@@ -548,9 +626,33 @@ impl Player {
                     _ => None,
                 };
             }
-            Prop::TrackList | Prop::ChapterList | Prop::Playlist | Prop::Width | Prop::Height => {}
+            Prop::TrackList
+            | Prop::ChapterList
+            | Prop::Playlist
+            | Prop::Width
+            | Prop::Height
+            | Prop::CacheState => {}
         }
         None
+    }
+
+    /// The buffered range around playback, from `demuxer-cache-state`.
+    fn read_seekable(&self) -> Option<(f64, f64)> {
+        let text = self.mpv.get_property_string("demuxer-cache-state")?;
+        let cache: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let ranges: Vec<(f64, f64)> = cache
+            .get("seekable-ranges")?
+            .as_array()?
+            .iter()
+            .filter_map(|r| Some((r.get("start")?.as_f64()?, r.get("end")?.as_f64()?)))
+            .collect();
+        let pos = self.state.position;
+        // The range playback is in, else the latest.
+        ranges
+            .iter()
+            .find(|(s, e)| pos.is_some_and(|p| p >= s - 1.0 && p <= e + 1.0))
+            .or_else(|| ranges.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+            .copied()
     }
 
     fn read_tracks(&self) -> Vec<Track> {
@@ -717,6 +819,9 @@ impl Player {
     }
 
     pub fn toggle_pause(&mut self) {
+        if !self.state.paused {
+            self.leave_live_edge();
+        }
         // At the end of a file (keep-open), unpausing should start over.
         let at_end = match (self.state.position, self.state.duration) {
             (Some(pos), Some(dur)) => self.state.paused && dur - pos < 0.25,
@@ -728,20 +833,68 @@ impl Player {
         self.run(&["cycle", "pause"]);
     }
 
-    pub fn set_paused(&self, paused: bool) {
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            self.leave_live_edge();
+        }
         if let Err(err) = self.mpv.set_property_flag("pause", paused) {
             eprintln!("inari: {err:#}");
         }
     }
 
-    pub fn seek_relative(&self, seconds: f64) {
-        self.run(&["seek", &seconds.to_string(), "relative"]);
+    pub fn seek_relative(&mut self, seconds: f64) {
+        if self.live_seek(seconds) {
+            self.run(&["seek", &seconds.to_string(), "relative"]);
+        }
     }
 
     /// Moves by `seconds` (negative is back), landing on the exact frame
     /// rather than the nearest keyframe, so small steps don't get stuck.
-    pub fn seek_relative_exact(&self, seconds: f64) {
-        self.run(&["seek", &seconds.to_string(), "relative+exact"]);
+    pub fn seek_relative_exact(&mut self, seconds: f64) {
+        if self.live_seek(seconds) {
+            self.run(&["seek", &seconds.to_string(), "relative+exact"]);
+        }
+    }
+
+    /// Before a relative seek on a live stream: back leaves the live edge,
+    /// and forward past it goes live instead. False when that's done it.
+    fn live_seek(&mut self, seconds: f64) -> bool {
+        if !self.state.is_live() {
+            return true;
+        }
+        if seconds < 0.0 {
+            self.leave_live_edge();
+            return true;
+        }
+        if self.state.live_lag.is_none() {
+            // Already live: there's nothing ahead.
+            return false;
+        }
+        if self.state.behind_live() - seconds <= LIVE_SLACK {
+            self.go_live();
+            return false;
+        }
+        true
+    }
+
+    /// Marks playback as behind live, remembering how far the edge runs
+    /// ahead of it when live, so the time behind can be told.
+    fn leave_live_edge(&mut self) {
+        if self.state.is_live()
+            && self.state.live_lag.is_none()
+            && let (Some((_, end)), Some(pos)) = (self.state.seekable, self.state.position)
+        {
+            self.state.live_lag = Some((end - pos).max(0.0));
+        }
+    }
+
+    /// Back to the live edge of a stream watched behind it.
+    pub fn go_live(&mut self) {
+        let Some(lag) = self.state.live_lag.take() else { return };
+        if let Some((_, end)) = self.state.seekable {
+            self.run(&["seek", &(end - lag).to_string(), "absolute"]);
+        }
+        self.set_paused(false);
     }
 
     /// Jumps to `seconds` from the start, landing on the exact frame.
@@ -751,7 +904,23 @@ impl Player {
 
     /// Seeks to a fraction of the duration. `exact` is slower but lands on
     /// the precise frame; use it when the user releases the seek bar.
-    pub fn seek_fraction(&self, fraction: f32, exact: bool) {
+    pub fn seek_fraction(&mut self, fraction: f32, exact: bool) {
+        if let Some((start, edge)) = self.state.live_window() {
+            // Along a live stream's buffer, with its right end the edge.
+            if fraction >= 0.995 {
+                if exact {
+                    self.go_live();
+                }
+                return;
+            }
+            self.leave_live_edge();
+            let time = start + f64::from(fraction) * (edge - start);
+            let mode = if exact { "absolute+exact" } else { "absolute+keyframes" };
+            if let Err(err) = self.mpv.command_async(&["seek", &time.to_string(), mode]) {
+                eprintln!("inari: {err:#}");
+            }
+            return;
+        }
         let mode = if exact { "absolute-percent+exact" } else { "absolute-percent+keyframes" };
         let percent = (f64::from(fraction) * 100.0).clamp(0.0, 100.0);
         if let Err(err) = self.mpv.command_async(&["seek", &percent.to_string(), mode]) {
@@ -1137,6 +1306,31 @@ mod tests {
         assert_eq!(state.progress(), 1.0);
         state.duration = Some(60.0);
         assert!(!state.is_live());
+    }
+
+    #[test]
+    fn follows_the_live_edge() {
+        let mut state = PlayerState {
+            idle: false,
+            position: Some(100.0),
+            seekable: Some((40.0, 120.0)),
+            ..PlayerState::default()
+        };
+        // Watching live: playback is the edge, 20 s behind the newest data.
+        assert!(state.is_live());
+        assert_eq!(state.live_window(), Some((40.0, 100.0)));
+        assert_eq!(state.progress(), 1.0);
+        assert_eq!(state.behind_live(), 0.0);
+        // Gone back 30 s while the stream moved on 10 s.
+        state.live_lag = Some(20.0);
+        state.position = Some(70.0);
+        state.seekable = Some((50.0, 130.0));
+        assert_eq!(state.live_window(), Some((50.0, 110.0)));
+        assert_eq!(state.behind_live(), 40.0);
+        assert!((state.progress() - 1.0 / 3.0).abs() < 1e-6);
+        // Too little buffered yet for a bar.
+        state.seekable = Some((65.0, 80.0));
+        assert_eq!(state.live_window(), None);
     }
 
     #[test]

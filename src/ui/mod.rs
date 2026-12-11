@@ -758,7 +758,7 @@ impl PlayerView {
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.take() == Some(Drag::Seek)
-            && let (Some(player), Some(fraction)) = (self.player.as_ref(), self.seek_preview)
+            && let (Some(player), Some(fraction)) = (self.player.as_mut(), self.seek_preview)
         {
             player.seek_fraction(fraction, true);
         }
@@ -809,7 +809,9 @@ impl PlayerView {
                 (pos + seconds).clamp(0.0, end)
             });
             let mut osd = Osd::new(icon, format!("{sign}{} seconds", seconds.abs()));
-            if let (Some(target), Some(duration)) = (target, p.state.duration) {
+            if let (Some(target), Some(duration)) = (target, p.state.duration)
+                && !p.state.is_live()
+            {
                 osd = osd.value(format!("{} / {}", format_time(target), format_time(duration)));
             }
             Some(osd)

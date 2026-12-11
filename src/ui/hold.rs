@@ -110,7 +110,7 @@ impl PlayerView {
         if !self.hold.is_some_and(|h| h.epoch == epoch && h.active && h.side == HoldSide::Rewind) {
             return false;
         }
-        if let Some(player) = self.player.as_ref()
+        if let Some(player) = self.player.as_mut()
             && player.state.position.is_some_and(|p| p > 0.0)
         {
             player.seek_relative_exact(-REWIND_TICK.as_secs_f64() * HOLD_SPEED);

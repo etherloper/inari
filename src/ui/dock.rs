@@ -15,7 +15,7 @@ use gpui::{
 use super::view::icon;
 use super::{Drag, Panel, PlayerView, SettingsPage, theme};
 use crate::assets::Icon;
-use crate::player::{PlayerState, chapter_segments, format_time};
+use crate::player::{LIVE_SLACK, PlayerState, chapter_segments, format_time};
 use crate::settings::Settings;
 
 /// Distance from the window's bottom edge to the top of the dock (its
@@ -91,8 +91,14 @@ impl PlayerView {
         let progress = self.seek_preview.unwrap_or_else(|| state.progress());
         let bounds = self.seek_bounds.clone();
         let duration = state.duration.unwrap_or(0.0);
-        let seekable = duration > 0.0;
-        let segments = chapter_segments(&state.chapters, duration);
+        // A live stream's bar runs along what's buffered, up to the edge.
+        let live = state.live_window();
+        let seekable = duration > 0.0 || live.is_some();
+        let segments = if live.is_some() {
+            vec![(0.0, 1.0)]
+        } else {
+            chapter_segments(&state.chapters, duration)
+        };
         let chaptered = segments.len() > 1;
         let hover = self.seek_hover.filter(|_| seekable);
         let active = hover.is_some() || self.drag == Some(Drag::Seek);
@@ -162,7 +168,14 @@ impl PlayerView {
 
         let tooltip = hover.map(|fraction| {
             let time = f64::from(fraction) * duration;
-            let chapter = state.chapter_at(time).and_then(|c| c.title.clone());
+            let chapter =
+                state.chapter_at(time).and_then(|c| c.title.clone()).filter(|_| live.is_none());
+            let label = match live {
+                Some((start, edge)) => {
+                    live_offset(edge - start - f64::from(fraction) * (edge - start))
+                }
+                None => format_time(time),
+            };
             let width = 160.0;
             let card = div()
                 .flex()
@@ -175,7 +188,7 @@ impl PlayerView {
                 .bg(rgba(0x14141ce6))
                 .border_1()
                 .border_color(rgba(0xffffff33))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format_time(time)))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(label))
                 .children(chapter.map(|title| {
                     div()
                         .max_w_full()
@@ -419,14 +432,35 @@ impl PlayerView {
     /// when that's turned on. Clicking flips it.
     fn end_time(&self, shown: f64, state: &PlayerState, cx: &mut Context<Self>) -> AnyElement {
         if state.is_live() {
-            // A live stream has no end: a dot and "Live" stand in for it.
+            // A live stream has no end: "Live" stands in for it, its dot lit
+            // at the edge. Behind it, clicking goes back to live.
+            let behind = state.behind_live() > LIVE_SLACK;
             return div()
+                .id("live")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .child(div().size(px(6.)).rounded_full().bg(theme::text()))
+                .px(px(6.))
+                .mr(px(-6.))
+                .rounded(px(6.))
+                .child(div().size(px(7.)).rounded_full().bg(if behind {
+                    rgba(0xffffff59)
+                } else {
+                    theme::text()
+                }))
                 .child("Live")
+                .when(behind, |el| {
+                    el.cursor_pointer().hover(|s| s.bg(rgba(0xffffff14))).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.with_player(cx, |p| {
+                                p.go_live();
+                                None
+                            })
+                        },
+                    ))
+                })
                 .into_any_element();
         }
         let duration = state.duration.unwrap_or(0.0);
@@ -608,7 +642,18 @@ impl PlayerView {
             .text_size(px(14.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgba(0xffffffcc))
-            .child(format_time(position))
+            .child(match state.live_window() {
+                // How far behind live, as the bar's pointer would say.
+                Some((start, edge)) => {
+                    let behind = match self.seek_preview {
+                        Some(f) => (edge - start) * (1.0 - f64::from(f)),
+                        None => state.behind_live(),
+                    };
+                    if behind > LIVE_SLACK { live_offset(behind) } else { String::new() }
+                }
+                None if state.is_live() => String::new(),
+                None => format_time(position),
+            })
             .child(self.end_time(position, state, cx));
 
         div()
@@ -674,4 +719,9 @@ impl PlayerView {
             .child(self.transport(state, cx))
             .child(self.bottom_bar(state, window, cx))
     }
+}
+
+/// A time behind live, as "−1:05", or "Live" at the edge.
+fn live_offset(behind: f64) -> String {
+    if behind <= LIVE_SLACK { "Live".to_owned() } else { format!("−{}", format_time(behind)) }
 }
