@@ -69,6 +69,9 @@ const HEADER_HEIGHT: f32 = 32.0;
 const HOUR_WIDTH: f32 = 320.0;
 const SIDE_PADDING: f32 = 16.0;
 const DETAILS_WIDTH: f32 = 400.0;
+/// A row of the category menu, and the most of its list shown at once.
+const GROUP_ROW: f32 = 36.0;
+const GROUP_LIST_HEIGHT: f32 = 360.0;
 const DETAILS_SLIDE: std::time::Duration = std::time::Duration::from_millis(260);
 /// How far the arrow keys and buttons move through time.
 const STEP: i64 = 30 * 60;
@@ -124,7 +127,7 @@ pub(in crate::ui) struct Grid {
     focus: FocusHandle,
     search: Entity<TextField>,
     group_search: Entity<TextField>,
-    groups_scroll: ScrollHandle,
+    groups_scroll: UniformListScrollHandle,
     details_scroll: ScrollHandle,
     /// Leftover sideways scrolling, in pixels, below a minute's worth.
     scroll_rest: f32,
@@ -166,7 +169,7 @@ impl PlayerView {
             focus,
             search,
             group_search,
-            groups_scroll: ScrollHandle::new(),
+            groups_scroll: UniformListScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             scroll_rest: 0.0,
             rows: RefCell::new(None),
@@ -449,7 +452,7 @@ impl PlayerView {
             format!("{shown} of {total} channels")
         };
         let group_label = tv.group.clone().unwrap_or_else(|| "All categories".to_owned());
-        let has_groups = !tv.list.groups().is_empty();
+        let has_groups = !tv.groups.is_empty();
         let groups_open = grid.groups_open;
         let search = grid.search.clone();
         let searching = !search.read(cx).text().is_empty();
@@ -1078,47 +1081,80 @@ impl PlayerView {
         Some(drawer.into_any_element())
     }
 
-    /// The categories, under their button: a filter, then the list.
+    /// The categories, under their button: a filter, then the list, of
+    /// which only the rows on screen are built.
     fn guide_groups(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tv) = self.tv.as_ref() else { return div().into_any_element() };
         let Some(grid) = tv.grid.as_ref() else { return div().into_any_element() };
         let filter = grid.group_search.read(cx).text().trim().to_lowercase();
         let scroll = grid.groups_scroll.clone();
-        let mut groups: Vec<(Option<String>, usize)> = vec![(None, tv.list.channels.len())];
-        for group in tv.list.groups() {
-            let count =
-                tv.list.channels.iter().filter(|c| c.group.as_deref() == Some(group)).count();
-            groups.push((Some(group.to_owned()), count));
+        let bar = scroll.0.borrow().base_handle.clone();
+        let mut groups: Vec<(Option<String>, usize)> = Vec::new();
+        if filter.is_empty() {
+            groups.push((None, tv.list.channels.len()));
         }
-        groups.retain(|(g, _)| {
-            filter.is_empty() || g.as_deref().is_some_and(|g| g.to_lowercase().contains(&filter))
-        });
+        groups.extend(
+            tv.groups
+                .iter()
+                .filter(|(g, _)| filter.is_empty() || g.to_lowercase().contains(&filter))
+                .map(|(g, n)| (Some(g.clone()), *n)),
+        );
         let selected = tv.group.clone();
-        let nothing = groups.is_empty();
-        let rows = groups.into_iter().enumerate().map(|(i, (group, count))| {
-            let chosen = group == selected;
-            let label = group.clone().unwrap_or_else(|| "All categories".to_owned());
-            div()
-                .id(ElementId::named_usize("guide-group", i))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .h(px(34.))
-                .px_3()
-                .mr(px(8.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_sm()
-                .hover(|s| s.bg(theme::hover()))
-                .when(chosen, |el| el.bg(theme::selected()))
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .child(div().text_xs().text_color(theme::text_muted()).child(count.to_string()))
-                .when(chosen, |el| el.child(icon(Icon::Check, 12.)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.pick_group(group.clone(), window, cx)
-                }))
-        });
+        let count = groups.len();
+        let groups = Rc::new(groups);
+        let height = (count as f32 * GROUP_ROW).min(GROUP_LIST_HEIGHT);
+
+        let list = uniform_list(
+            "guide-group-list",
+            count,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|i| groups.get(i).cloned().map(|g| (i, g)))
+                    .map(|(i, (group, count))| {
+                        let chosen = group == selected;
+                        let label = group.clone().unwrap_or_else(|| "All categories".to_owned());
+                        div()
+                            .id(ElementId::named_usize("guide-group", i))
+                            .w_full()
+                            .h(px(GROUP_ROW))
+                            .pb(px(2.))
+                            .pr(px(10.))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .map(|el| {
+                                        if chosen {
+                                            el.bg(theme::selected())
+                                        } else {
+                                            el.hover(|s| s.bg(theme::hover()))
+                                        }
+                                    })
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(count.to_string()),
+                                    )
+                                    .when(chosen, |el| el.child(icon(Icon::Check, 12.))),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pick_group(group.clone(), window, cx)
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(scroll)
+        .w_full()
+        .h(px(height));
 
         deferred(
             div()
@@ -1135,17 +1171,18 @@ impl PlayerView {
                         if filter.is_empty() {
                             return None;
                         }
-                        tv.list
-                            .groups()
-                            .into_iter()
-                            .find(|g| g.to_lowercase().contains(&filter))
-                            .map(str::to_owned)
+                        tv.groups
+                            .iter()
+                            .find(|(g, _)| g.to_lowercase().contains(&filter))
+                            .map(|(g, _)| g.clone())
                     });
                     if let Some(group) = first {
                         this.pick_group(Some(group), window, cx);
                     }
                 }))
                 .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_groups(window, cx)))
+                // Not the guide's: the wheel scrolls the menu, not time.
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .occlude()
                 .absolute()
                 .top(px(40.))
@@ -1170,35 +1207,22 @@ impl PlayerView {
                             .child(icon(Icon::Search, 14.)),
                     ),
                 )
-                .child(
-                    div()
-                        .relative()
-                        .max_h(px(360.))
-                        .flex()
-                        .flex_col()
-                        .child(
+                .map(|el| {
+                    if count == 0 {
+                        el.child(
                             div()
-                                .id("guide-group-scroll")
-                                .track_scroll(&scroll)
-                                .max_h(px(360.))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .children(rows)
-                                .when(nothing, |el| {
-                                    el.child(
-                                        div()
-                                            .px_3()
-                                            .py_4()
-                                            .text_sm()
-                                            .text_color(theme::text_muted())
-                                            .child("No categories match."),
-                                    )
-                                }),
+                                .px_3()
+                                .py_4()
+                                .text_sm()
+                                .text_color(theme::text_muted())
+                                .child("No categories match."),
                         )
-                        .child(scrollbar("guide-group-bar", scroll)),
-                ),
+                    } else {
+                        el.child(
+                            div().relative().child(list).child(scrollbar("guide-group-bar", bar)),
+                        )
+                    }
+                }),
         )
         .with_priority(1)
         .into_any_element()

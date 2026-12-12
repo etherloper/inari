@@ -1,6 +1,7 @@
 //! IPTV: playlists of channels, their programme guide (EPG), and the
 //! channel sidebar with what's on now and next and each channel's schedule.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -51,6 +52,10 @@ pub(super) struct Tv {
     /// The playlist's path or address.
     source: String,
     list: Arc<ChannelList>,
+    /// The list's groups with their channel counts, worked out once.
+    groups: Rc<Vec<(String, usize)>>,
+    /// The sidebar's channels for a (search, group), kept until they change.
+    visible_cache: RefCell<Option<(VisibleKey, Rc<Vec<usize>>)>>,
     current: usize,
     guide: GuideState,
     logos: HashMap<String, Logo>,
@@ -68,6 +73,9 @@ pub(super) struct Tv {
     _guide_task: Option<Task<()>>,
     _ticker: Task<()>,
 }
+
+/// What the sidebar's channels were picked by: the search and the group.
+type VisibleKey = (String, Option<String>);
 
 enum GuideState {
     /// The playlist names no guide.
@@ -104,20 +112,31 @@ impl Tv {
     }
 
     /// The channels the search and group let through, by index.
-    fn visible(&self, query: &str) -> Vec<usize> {
+    fn visible(&self, query: &str) -> Rc<Vec<usize>> {
         let query = query.trim().to_lowercase();
-        self.list
+        let key = (query, self.group.clone());
+        if let Some((cached, rows)) = self.visible_cache.borrow().as_ref()
+            && *cached == key
+        {
+            return rows.clone();
+        }
+        let query = key.0.as_str();
+        let rows: Vec<usize> = self
+            .list
             .channels
             .iter()
             .enumerate()
             .filter(|(_, c)| self.group.is_none() || c.group == self.group)
             .filter(|(_, c)| {
                 query.is_empty()
-                    || c.name.to_lowercase().contains(&query)
-                    || c.group.as_deref().is_some_and(|g| g.to_lowercase().contains(&query))
+                    || c.name.to_lowercase().contains(query)
+                    || c.group.as_deref().is_some_and(|g| g.to_lowercase().contains(query))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        let rows = Rc::new(rows);
+        *self.visible_cache.borrow_mut() = Some((key, rows.clone()));
+        rows
     }
 }
 
@@ -261,6 +280,10 @@ impl PlayerView {
         });
         self.tv = Some(Tv {
             source,
+            groups: Rc::new(
+                list.group_counts().into_iter().map(|(g, n)| (g.to_owned(), n)).collect(),
+            ),
+            visible_cache: RefCell::new(None),
             list: Arc::new(list),
             current,
             guide: GuideState::None,
@@ -550,7 +573,7 @@ impl PlayerView {
     fn channel_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tv) = self.tv.as_ref() else { return div().into_any_element() };
         let query = tv.search.read(cx).text().to_owned();
-        let visible = Rc::new(tv.visible(&query));
+        let visible = tv.visible(&query);
         let nothing = visible.is_empty();
         let total = tv.list.channels.len();
         let guide_note = match &tv.guide {
@@ -564,7 +587,7 @@ impl PlayerView {
         } else {
             format!("{} of {total} channels{guide_note}", visible.len())
         };
-        let has_groups = !tv.list.groups().is_empty();
+        let has_groups = !tv.groups.is_empty();
         let group_label = tv.group.clone().unwrap_or_else(|| "All channels".to_owned());
         let search = tv.search.clone();
         let scroll = tv.list_scroll.clone();
@@ -755,11 +778,7 @@ impl PlayerView {
     fn group_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tv) = self.tv.as_ref() else { return div().into_any_element() };
         let mut counts: Vec<(Option<String>, usize)> = vec![(None, tv.list.channels.len())];
-        for group in tv.list.groups() {
-            let count =
-                tv.list.channels.iter().filter(|c| c.group.as_deref() == Some(group)).count();
-            counts.push((Some(group.to_owned()), count));
-        }
+        counts.extend(tv.groups.iter().map(|(g, n)| (Some(g.clone()), *n)));
         let selected = tv.group.clone();
         let header = self.panel_header(
             "Groups",

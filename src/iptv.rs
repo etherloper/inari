@@ -24,15 +24,19 @@ pub struct ChannelList {
 }
 
 impl ChannelList {
-    /// The groups, in the order they first appear.
-    pub fn groups(&self) -> Vec<&str> {
-        let mut groups: Vec<&str> = Vec::new();
+    /// The groups, in the order they first appear, with how many channels
+    /// each has. One pass, for lists of tens of thousands of channels.
+    pub fn group_counts(&self) -> Vec<(&str, usize)> {
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut counts: Vec<(&str, usize)> = Vec::new();
         for group in self.channels.iter().filter_map(|c| c.group.as_deref()) {
-            if !groups.contains(&group) {
-                groups.push(group);
-            }
+            let at = *index.entry(group).or_insert_with(|| {
+                counts.push((group, 0));
+                counts.len() - 1
+            });
+            counts[at].1 += 1;
         }
-        groups
+        counts
     }
 }
 
@@ -204,7 +208,7 @@ https://tv.example/news.ts
         assert_eq!(list.channels[1].guide_id, None);
         assert_eq!(list.channels[2].group.as_deref(), Some("Radio"));
         assert_eq!(list.channels[2].url, "https://tv.example/live/music.m3u8");
-        assert_eq!(list.groups(), ["UK, General", "News", "Radio"]);
+        assert_eq!(list.group_counts(), [("UK, General", 1), ("News", 1), ("Radio", 1)]);
     }
 
     #[test]
