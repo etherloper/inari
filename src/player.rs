@@ -795,6 +795,13 @@ impl Player {
         self.set_paused(false);
     }
 
+    /// Stops playing, back to the empty player.
+    pub fn stop(&mut self) {
+        self.save_position();
+        self.leave_channels();
+        self.run(&["stop"]);
+    }
+
     /// Back to files: their own titles, and resuming as the settings say.
     fn leave_channels(&mut self) {
         if std::mem::take(&mut self.channel) {

@@ -547,6 +547,42 @@ impl PlayerView {
         window.set_window_title(&title);
     }
 
+    /// Back to how Inari opens: nothing playing, no panel, the window titled
+    /// "Inari" at the size it has when empty, and the welcome screen.
+    fn reset_to_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(player) = self.player.as_mut() {
+            player.stop();
+        }
+        self.tv = None;
+        self.playlist_task = None;
+        self.finish_opening(cx);
+        self.resize_to_video = false;
+        self.panel = Panel::None;
+        self.seek_preview = None;
+        self.osd = None;
+        self.osd_task = None;
+        if let Some(old) = self.frame.take() {
+            self.retired.push(old);
+        }
+        window.set_window_title("Inari");
+        // The empty window's size: as it was left this session, else as
+        // Inari last closed, else the first-launch default.
+        let maximized = window.is_maximized();
+        if !window.is_fullscreen() && !maximized {
+            let empty = self
+                .empty_bounds
+                .map(|b| b.get_bounds().size)
+                .or_else(|| storage::load_window_size().map(|s| size(px(s.width), px(s.height))));
+            let empty = empty.unwrap_or(size(px(960.), px(540.)));
+            window.resize(size(
+                empty.width.max(px(MIN_WINDOW_WIDTH)),
+                empty.height.max(px(MIN_WINDOW_HEIGHT)),
+            ));
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
     /// Resizes the window to the video's aspect ratio, as IINA does, keeping
     /// it within 85% of the screen.
     fn fit_window_to_video(&self, window: &mut Window, cx: &App) {

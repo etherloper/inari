@@ -371,6 +371,47 @@ impl PlayerView {
         self.tv.as_ref().map(|tv| tv.source.as_str())
     }
 
+    /// The Xtream account whose channels are playing.
+    pub(super) fn signed_in(&self) -> Option<Account> {
+        self.tv_source().and_then(Account::from_url)
+    }
+
+    /// Signs out of the Xtream account playing: stops, and forgets it (the
+    /// recent list, its last channel, its downloaded channels and guide),
+    /// so another provider can be signed in to.
+    pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.signed_in().is_none() {
+            return;
+        }
+        let Some(tv) = self.tv.take() else { return };
+        self.forget_source(&tv.source, &tv.list.guide_urls);
+        if let Some(dialog) = self.open_dialog.as_ref() {
+            dialog.clear_account(cx);
+        }
+        self.reset_to_empty(window, cx);
+    }
+
+    /// Forgets a playlist or account: off the recent list, its last
+    /// channel, and what was downloaded for it (its channels and guides).
+    pub(super) fn forget_source(&mut self, source: &str, guide_urls: &[String]) {
+        storage::forget_recent(&mut self.recent, std::path::Path::new(source));
+        storage::forget_last_channel(source);
+        let account_guide = Account::from_url(source).map(|a| a.guide_url());
+        let cached = std::iter::once(net::cache_path("playlists", source, "m3u")).chain(
+            guide_urls
+                .iter()
+                .chain(account_guide.as_ref())
+                .map(|url| net::cache_path("guides", url, "xml")),
+        );
+        for path in cached.flatten() {
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("inari: can't remove {}: {err}", path.display());
+            }
+        }
+    }
+
     /// What's on the playing channel, for the dock: the title and its times.
     pub(super) fn tv_now_playing(&self) -> Option<String> {
         let tv = self.tv.as_ref()?;
@@ -685,7 +726,57 @@ impl PlayerView {
                 )
             })
             .child(rows)
+            .children(self.account_footer(cx))
             .into_any_element()
+    }
+
+    /// Along the sidebar's foot, for an Xtream account: who's signed in,
+    /// and a way to sign out.
+    fn account_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let account = self.signed_in()?;
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(rgba(0xffffff14))
+                .child(icon(Icon::Tv, 16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().text_sm().child(account.host().to_owned()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("Signed in as {}", account.username)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("channels-sign-out")
+                        .flex_none()
+                        .px_3()
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(theme::hover())
+                        .hover(|s| s.bg(theme::pressed()))
+                        .child("Sign Out")
+                        .on_click(cx.listener(|this, _, window, cx| this.sign_out(window, cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     fn channel_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {

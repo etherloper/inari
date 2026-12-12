@@ -144,20 +144,47 @@ impl PlayerView {
         let recent = self.recent.iter().take(6).enumerate().map(|(i, path)| {
             let (glyph, name, folder) = recent_label(path);
             let target = path.clone();
+            let forget = path.to_string_lossy().into_owned();
             div()
                 .id(ElementId::named_usize("recent", i))
+                .group("recent")
                 .flex()
                 .items_center()
                 .gap_3()
-                .px_3()
+                .pl_3()
+                .pr_1()
                 .py_2()
                 .rounded(px(8.))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::hover()))
                 .child(icon(glyph, 16.))
-                .child(div().flex().flex_col().min_w_0().child(div().truncate().child(name)).child(
-                    div().truncate().text_xs().text_color(theme::text_muted()).child(folder),
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(name))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(folder),
+                        ),
+                )
+                // Shown on hover: take it off the list (an account is signed
+                // out of, and its downloads deleted).
+                .child(
+                    div().invisible().group_hover("recent", |s| s.visible()).child(
+                        icon_button(ElementId::named_usize("recent-forget", i), Icon::Close, 12.)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.forget_source(&forget, &[]);
+                                cx.notify();
+                            })),
+                    ),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_paths(vec![target.clone()], false, cx);
                 }))

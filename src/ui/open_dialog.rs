@@ -53,6 +53,13 @@ impl OpenDialog {
         )
     }
 
+    /// Empties the sign-in form, after signing out.
+    pub(super) fn clear_account(&self, cx: &mut gpui::App) {
+        for field in [&self.server, &self.username, &self.password] {
+            field.update(cx, |f, cx| f.set_text("", cx));
+        }
+    }
+
     /// What Open would open, if the form is filled in enough.
     fn target(&self, cx: &gpui::App) -> Option<PathBuf> {
         match self.tab {
@@ -189,17 +196,72 @@ impl PlayerView {
                 .child(div().text_xs().text_color(theme::text_muted()).child(label))
                 .child(field.clone())
         };
+        let signed_in = self.signed_in();
         let (note, form) = match tab {
             Tab::Link => (
                 "A video link, a live stream (.m3u8), or a playlist of channels (.m3u).",
                 div().child(dialog.link.clone()),
             ),
             Tab::Xtream => (
-                "Sign in with the details from your IPTV provider.",
+                if signed_in.is_some() {
+                    "Sign in to another provider, or sign out of this one."
+                } else {
+                    "Sign in with the details from your IPTV provider."
+                },
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .children(signed_in.map(|account| {
+                        // The account playing, with a way out of it.
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .p_3()
+                            .rounded(px(10.))
+                            .bg(rgba(0xffffff0f))
+                            .child(super::view::icon(crate::assets::Icon::Tv, 16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(account.host().to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(format!("Signed in as {}", account.username)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("url-sign-out")
+                                    .flex_none()
+                                    .px_3()
+                                    .py(px(5.))
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(theme::hover())
+                                    .hover(|s| s.bg(theme::pressed()))
+                                    .child("Sign Out")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sign_out(window, cx);
+                                        this.set_tab(Tab::Xtream, window, cx);
+                                    })),
+                            )
+                    }))
                     .child(labelled("Server", &dialog.server))
                     .child(labelled("Username", &dialog.username))
                     .child(labelled("Password", &dialog.password)),

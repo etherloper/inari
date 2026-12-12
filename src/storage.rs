@@ -105,6 +105,27 @@ pub fn push_recent(recent: &mut Vec<PathBuf>, path: &Path) {
     save_recent(recent);
 }
 
+/// Takes `path` off the recent list, on disk too.
+pub fn forget_recent(recent: &mut Vec<PathBuf>, path: &Path) {
+    let before = recent.len();
+    recent.retain(|p| p != path);
+    if recent.len() != before {
+        save_recent(recent);
+    }
+}
+
+/// Forgets the channel last watched from the playlist at `list`.
+pub fn forget_last_channel(list: &str) {
+    let Some(file) = last_channels_file() else { return };
+    let mut entries = load_last_channels();
+    let before = entries.len();
+    entries.retain(|(l, _)| l != list);
+    if entries.len() != before {
+        let text: String = entries.iter().map(|(l, c)| format!("{l}\t{c}\n")).collect();
+        write(&file, &text);
+    }
+}
+
 /// Empties the recent-files list, on disk too.
 pub fn clear_recent(recent: &mut Vec<PathBuf>) {
     recent.clear();
