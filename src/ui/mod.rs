@@ -514,7 +514,9 @@ impl PlayerView {
                 if let Some(old) = self.frame.take() {
                     self.retired.push(old);
                 }
-                self.resize_to_video = true;
+                // TV fits the window to the first channel only: switching
+                // channels shouldn't resize it each time.
+                self.resize_to_video = !self.tv_window_fitted();
             }
             Notice::FileLoaded => {
                 self.finish_opening(cx);
@@ -536,6 +538,7 @@ impl PlayerView {
             Notice::VideoSizeChanged => {
                 if self.resize_to_video {
                     self.resize_to_video = false;
+                    self.note_tv_window_fitted();
                     if cx.global::<Settings>().fit_window_to_video {
                         self.fit_window_to_video(window, cx);
                     }

@@ -62,6 +62,8 @@ pub(super) struct Tv {
     current: usize,
     /// The channel watched before this one, to go back to.
     previous: Option<usize>,
+    /// The window has been fitted to a channel's picture already.
+    window_fitted: bool,
     guide: GuideState,
     logos: HashMap<String, Logo>,
     logo_queue: Vec<(String, PathBuf)>,
@@ -298,6 +300,7 @@ impl PlayerView {
             list: Arc::new(list),
             current,
             previous: None,
+            window_fitted: false,
             guide: GuideState::None,
             logos: HashMap::new(),
             logo_queue: Vec::new(),
@@ -380,6 +383,17 @@ impl PlayerView {
         };
         self.play_channel(next, cx);
         self.scroll_to_channel(next, cx);
+    }
+
+    /// Whether the window was already fitted to a channel of this list.
+    pub(super) fn tv_window_fitted(&self) -> bool {
+        self.tv.as_ref().is_some_and(|tv| tv.window_fitted)
+    }
+
+    pub(super) fn note_tv_window_fitted(&mut self) {
+        if let Some(tv) = self.tv.as_mut() {
+            tv.window_fitted = true;
+        }
     }
 
     /// Stars or unstars the channel playing.
