@@ -44,7 +44,7 @@ pub(in crate::ui) struct Layout {
     saved: ListLayout,
     favourites: HashSet<String>,
     hidden: HashSet<String>,
-    /// The categories in the list's own order, with their channel counts.
+    /// The categories A to Z, with their channel counts.
     natural: Vec<(String, usize)>,
     /// Every category, in the viewer's order.
     ordered: Vec<(String, usize)>,
@@ -60,7 +60,10 @@ pub(in crate::ui) struct Layout {
 
 impl Layout {
     pub(super) fn new(list: &ChannelList, saved: ListLayout) -> Self {
-        let natural = list.group_counts().into_iter().map(|(g, n)| (g.to_owned(), n)).collect();
+        // A to Z (ignoring case) until the viewer puts them in their own order.
+        let mut natural: Vec<(String, usize)> =
+            list.group_counts().into_iter().map(|(g, n)| (g.to_owned(), n)).collect();
+        natural.sort_by_cached_key(|(g, _)| g.to_lowercase());
         let mut layout = Self {
             saved,
             favourites: HashSet::new(),
@@ -371,7 +374,7 @@ impl PlayerView {
                                 .bg(theme::hover())
                                 .hover(|s| s.bg(theme::pressed()))
                                 .text_center()
-                                .child("Show All in the List's Order")
+                                .child("Show All, A to Z")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_groups();
                                     cx.notify();
