@@ -340,18 +340,25 @@ impl PlayerView {
             })
         };
 
-        // The current time, down the whole grid.
+        // The current time, down the grid from just under the times.
         let now_line = (now >= start && now < end).then(|| {
             let x = SIDE_PADDING + CHANNEL_COLUMN + (now - start) as f32 / seconds_per_pixel();
-            div().absolute().top_0().bottom_0().left(px(x - 1.0)).w(px(2.)).bg(theme::text()).child(
-                div()
-                    .absolute()
-                    .top(px(-3.))
-                    .left(px(-3.))
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(theme::text()),
-            )
+            div()
+                .absolute()
+                .top(px(HEADER_HEIGHT))
+                .bottom_0()
+                .left(px(x - 1.0))
+                .w(px(2.))
+                .bg(theme::text())
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .left(px(-3.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(theme::text()),
+                )
         });
 
         let empty = match (&status, row_count) {
@@ -768,18 +775,6 @@ impl PlayerView {
                 .when(width > 96.0, |el| {
                     el.child(div().truncate().text_xs().text_color(theme::text_muted()).child(time))
                 })
-                .when(on && width > 40.0, |el| {
-                    // How far through it is, along the bottom edge.
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .bottom_0()
-                            .h(px(2.))
-                            .w(relative(p.progress(now)))
-                            .bg(rgba(0xffffffb3)),
-                    )
-                })
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     if e.click_count() == 2 {
                         return this.watch_from_guide(index, window, cx);
@@ -823,9 +818,22 @@ impl PlayerView {
             .items_center()
             .border_b_1()
             .border_color(rgba(0xffffff0f))
-            .when(current, |el| el.bg(rgba(0xffffff0a)))
+            .relative()
+            .when(current, |el| el.bg(rgba(0xffffff0f)))
             .child(cell)
             .child(strip)
+            // The channel playing: a soft ring around its whole row, drawn
+            // over it so programme blocks don't cover it.
+            .when(current, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset(px(1.))
+                        .rounded(px(10.))
+                        .border_2()
+                        .border_color(rgba(0xffffff8c)),
+                )
+            })
             .into_any_element()
     }
 
