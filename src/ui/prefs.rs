@@ -205,6 +205,19 @@ fn general(settings: &Settings) -> Vec<AnyElement> {
                         set(|s| s.remember_recent = !s.remember_recent),
                     ),
                 ),
+                if storage::has_login() {
+                    row(
+                        "Xtream sign-in",
+                        "Forget the server, username and password kept for the Open dialog.",
+                        text_button("forget-login", "Forget", |_, _, cx| {
+                            storage::forget_login();
+                            // Re-renders the pane, without the button.
+                            update(cx, |_| {});
+                        }),
+                    )
+                } else {
+                    row("Xtream sign-in", "None kept.", div())
+                },
                 row(
                     "Recent files",
                     "Forget every file in the list.",

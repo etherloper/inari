@@ -22,11 +22,13 @@ sha2 = "0.10"
 smallvec = "1.16.6"
 unicode-segmentation = "1.13"
 
-# mpv draws into a child window of the GPUI window on Windows (src/video_host.rs).
+# mpv draws into a child window of the GPUI window on Windows (src/video_host.rs),
+# and a saved Xtream password is encrypted for the signed-in user (src/secret.rs).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Cryptography",
     "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }

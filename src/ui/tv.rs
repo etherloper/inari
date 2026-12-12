@@ -281,6 +281,15 @@ impl PlayerView {
                 }
             }
         });
+        // Signed in from the form: remembered (so the Xtream tab is filled
+        // in next time) or forgotten, as its tickbox said.
+        if let Some(account) = Account::from_url(&source) {
+            match self.remember_login.take() {
+                Some(true) => storage::save_login(&account),
+                Some(false) => storage::forget_login(),
+                None => {}
+            }
+        }
         let layout = layout::Layout::new(&list, storage::load_layout(&source));
         self.tv = Some(Tv {
             source,
@@ -427,6 +436,14 @@ impl PlayerView {
         storage::forget_recent(&mut self.recent, std::path::Path::new(source));
         storage::forget_last_channel(source);
         storage::forget_layout(source);
+        // An account's saved sign-in goes with it.
+        if let Some(account) = Account::from_url(source)
+            && storage::load_login().is_some_and(|saved| {
+                saved.server == account.server && saved.username == account.username
+            })
+        {
+            storage::forget_login();
+        }
         let account_guide = Account::from_url(source).map(|a| a.guide_url());
         let cached = std::iter::once(net::cache_path("playlists", source, "m3u")).chain(
             guide_urls

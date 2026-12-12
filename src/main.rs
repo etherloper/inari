@@ -7,6 +7,7 @@ mod iptv;
 mod mpv;
 mod net;
 mod player;
+mod secret;
 mod settings;
 mod storage;
 mod ui;

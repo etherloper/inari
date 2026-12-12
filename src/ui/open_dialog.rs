@@ -11,6 +11,7 @@ use gpui::{
 
 use super::text_field::TextField;
 use super::{CancelUrl, ConfirmUrl, Panel, PlayerView, is_url, media_target, theme};
+use crate::assets::Icon;
 use crate::xtream::Account;
 
 actions!(open_dialog, [NextField, PrevField]);
@@ -35,6 +36,8 @@ pub(super) struct OpenDialog {
     server: Entity<TextField>,
     username: Entity<TextField>,
     password: Entity<TextField>,
+    /// Keep the sign-in for next time.
+    remember: bool,
 }
 
 impl OpenDialog {
@@ -74,7 +77,9 @@ impl PlayerView {
     /// the account playing (if any) on the Xtream tab.
     pub(super) fn open_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        let account = self.tv_source().and_then(Account::from_url);
+        // The account playing, else the one signed in to last time.
+        let account =
+            self.tv_source().and_then(Account::from_url).or_else(crate::storage::load_login);
         let field = |placeholder: &'static str, text: Option<String>, cx: &mut Context<Self>| {
             let field = cx.new(|cx| {
                 let mut field = TextField::new(placeholder, cx);
@@ -102,7 +107,8 @@ impl PlayerView {
         });
         cx.observe(&password, |_, _, cx| cx.notify()).detach();
         window.focus(&link.read(cx).focus_handle(cx));
-        self.open_dialog = Some(OpenDialog { tab: Tab::Link, link, server, username, password });
+        self.open_dialog =
+            Some(OpenDialog { tab: Tab::Link, link, server, username, password, remember: true });
         self.panel = Panel::None;
         cx.notify();
     }
@@ -123,6 +129,9 @@ impl PlayerView {
             }
             return;
         };
+        if dialog.tab == Tab::Xtream {
+            self.remember_login = Some(dialog.remember);
+        }
         self.close_url_dialog(window, cx);
         self.open_paths(vec![target], false, cx);
     }
@@ -264,7 +273,8 @@ impl PlayerView {
                     }))
                     .child(labelled("Server", &dialog.server))
                     .child(labelled("Username", &dialog.username))
-                    .child(labelled("Password", &dialog.password)),
+                    .child(labelled("Password", &dialog.password))
+                    .child(remember_box(dialog.remember, cx)),
             ),
         };
 
@@ -364,4 +374,48 @@ impl PlayerView {
                 .into_any_element(),
         )
     }
+}
+
+/// "Remember sign-in", ticked or not.
+fn remember_box(on: bool, cx: &mut Context<PlayerView>) -> impl IntoElement {
+    div()
+        .id("remember-sign-in")
+        .flex()
+        .items_center()
+        .gap_2()
+        .mt_1()
+        .cursor_pointer()
+        .text_sm()
+        .child(
+            div()
+                .size(px(18.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .border_1()
+                .map(|el| {
+                    if on {
+                        el.bg(theme::active()).border_color(theme::active())
+                    } else {
+                        el.border_color(rgba(0xffffff66))
+                    }
+                })
+                .when(on, |el| {
+                    el.child(
+                        gpui::svg()
+                            .path(Icon::Check.path())
+                            .size(px(13.))
+                            .text_color(theme::on_active()),
+                    )
+                }),
+        )
+        .child("Remember sign-in")
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Some(dialog) = this.open_dialog.as_mut() {
+                dialog.remember = !dialog.remember;
+            }
+            cx.notify();
+        }))
 }

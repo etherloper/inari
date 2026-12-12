@@ -194,6 +194,49 @@ pub fn forget_layout(list: &str) {
     }
 }
 
+fn login_file() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("account.txt"))
+}
+
+/// Remembers an Xtream sign-in for next time, its password sealed (see
+/// `secret`).
+pub fn save_login(account: &crate::xtream::Account) {
+    let Some(file) = login_file() else { return };
+    let Some(password) = crate::secret::seal(&account.password) else {
+        eprintln!("inari: can't protect the password, so it isn't saved");
+        return;
+    };
+    let text = format!(
+        "server\t{}\nusername\t{}\npassword\t{password}\n",
+        account.server, account.username
+    );
+    write(&file, &text);
+}
+
+/// The Xtream sign-in saved last time, if it can still be read.
+pub fn load_login() -> Option<crate::xtream::Account> {
+    let text = std::fs::read_to_string(login_file()?).ok()?;
+    let field = |name: &str| {
+        text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('\t')).map(str::to_owned)
+    };
+    let password = crate::secret::open(&field("password")?)?;
+    crate::xtream::Account::new(&field("server")?, &field("username")?, &password)
+}
+
+/// Whether an Xtream sign-in is kept.
+pub fn has_login() -> bool {
+    login_file().is_some_and(|file| file.exists())
+}
+
+pub fn forget_login() {
+    let Some(file) = login_file() else { return };
+    if let Err(err) = std::fs::remove_file(&file)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("inari: can't remove {}: {err}", file.display());
+    }
+}
+
 /// Empties the recent-files list, on disk too.
 pub fn clear_recent(recent: &mut Vec<PathBuf>) {
     recent.clear();

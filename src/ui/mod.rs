@@ -260,6 +260,9 @@ pub struct PlayerView {
     /// is drawn (see `glide_download`).
     download_started: Option<Instant>,
     download_fill: Cell<(f32, Instant)>,
+    /// Whether the sign-in form said to keep the account it's signing in
+    /// to; None when it was opened some other way.
+    remember_login: Option<bool>,
     /// Why the channel or stream isn't playing, over the picture.
     failure: Option<failure::Failure>,
     reconnect: failure::Reconnect,
@@ -408,6 +411,7 @@ impl PlayerView {
             update_task: None,
             download_started: None,
             download_fill: Cell::new((0.0, Instant::now())),
+            remember_login: None,
             failure: None,
             reconnect: failure::Reconnect::default(),
             osd: None,
