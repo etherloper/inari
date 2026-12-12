@@ -432,8 +432,8 @@ impl PlayerView {
     /// when that's turned on. Clicking flips it.
     fn end_time(&self, shown: f64, state: &PlayerState, cx: &mut Context<Self>) -> AnyElement {
         if state.is_live() {
-            // A live stream has no end: "Live" stands in for it, its dot lit
-            // at the edge. Behind it, clicking goes back to live.
+            // A live stream has no end: "Live" stands in for it, its dot red
+            // at the edge and grey behind it, when clicking goes back to live.
             let behind = state.behind_live() > LIVE_SLACK;
             return div()
                 .id("live")
@@ -448,7 +448,7 @@ impl PlayerView {
                 .child(div().size(px(7.)).rounded_full().bg(if behind {
                     rgba(0xffffff59)
                 } else {
-                    theme::text()
+                    theme::live()
                 }))
                 .child("Live")
                 .when(behind, |el| {

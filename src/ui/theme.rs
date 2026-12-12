@@ -38,6 +38,12 @@ pub fn danger() -> Rgba {
     rgb(0xe5484d)
 }
 
+/// The dot by "Live" while a stream is watched at its live edge: the
+/// bright red viewers know from live video elsewhere.
+pub fn live() -> Rgba {
+    rgb(0xff3040)
+}
+
 /// Fill of active controls: switches, the seek bar, the selected preset.
 pub fn active() -> Rgba {
     rgb(0xf5f5f7)
