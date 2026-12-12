@@ -126,6 +126,74 @@ pub fn forget_last_channel(list: &str) {
     }
 }
 
+/// How a channel list is arranged: its favourite channels (by URL), the
+/// order its categories go in, and the categories hidden.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListLayout {
+    pub favourites: Vec<String>,
+    pub group_order: Vec<String>,
+    pub hidden_groups: Vec<String>,
+}
+
+impl ListLayout {
+    fn parse(text: &str) -> Self {
+        let mut layout = Self::default();
+        for (kind, value) in text.lines().filter_map(|line| line.split_once('\t')) {
+            let value = value.to_owned();
+            match kind {
+                "favourite" => layout.favourites.push(value),
+                "group" => layout.group_order.push(value),
+                "hidden" => layout.hidden_groups.push(value),
+                _ => {}
+            }
+        }
+        layout
+    }
+
+    fn format(&self) -> String {
+        let lines = |kind: &str, values: &[String]| -> String {
+            values.iter().map(|v| format!("{kind}\t{v}\n")).collect()
+        };
+        lines("favourite", &self.favourites)
+            + &lines("group", &self.group_order)
+            + &lines("hidden", &self.hidden_groups)
+    }
+}
+
+/// Where the layout of the channel list at `list` is kept: one file per
+/// list, named by a hash of its address (which may hold a password).
+fn layout_file(list: &str) -> Option<PathBuf> {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(list.as_bytes());
+    let name: String = hash[..12].iter().map(|b| format!("{b:02x}")).collect();
+    data_dir().map(|dir| dir.join("lists").join(format!("{name}.txt")))
+}
+
+pub fn load_layout(list: &str) -> ListLayout {
+    layout_file(list)
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .map(|text| ListLayout::parse(&text))
+        .unwrap_or_default()
+}
+
+pub fn save_layout(list: &str, layout: &ListLayout) {
+    let Some(file) = layout_file(list) else { return };
+    if *layout == ListLayout::default() {
+        forget_layout(list);
+    } else {
+        write(&file, &layout.format());
+    }
+}
+
+pub fn forget_layout(list: &str) {
+    let Some(file) = layout_file(list) else { return };
+    if let Err(err) = std::fs::remove_file(&file)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("inari: can't remove {}: {err}", file.display());
+    }
+}
+
 /// Empties the recent-files list, on disk too.
 pub fn clear_recent(recent: &mut Vec<PathBuf>) {
     recent.clear();
@@ -201,6 +269,17 @@ fn remember(recent: &mut Vec<PathBuf>, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_layout_round_trips() {
+        let layout = ListLayout {
+            favourites: vec!["http://example.com/1.ts".to_owned()],
+            group_order: vec!["News".to_owned(), "UK | Sport".to_owned()],
+            hidden_groups: vec!["Radio".to_owned()],
+        };
+        assert_eq!(ListLayout::parse(&layout.format()), layout);
+        assert_eq!(ListLayout::parse(""), ListLayout::default());
+    }
 
     #[test]
     fn window_size_round_trips() {

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    AnyElement, AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement,
     IntoElement, KeyBinding, MouseButton, ParentElement, ScrollHandle, ScrollStrategy,
     StatefulInteractiveElement, Styled, StyledImage as _, Task, UniformListScrollHandle, Window,
     actions, div, img, prelude::FluentBuilder, px, relative, rgba, uniform_list,
@@ -28,6 +28,9 @@ use crate::xtream::{self, Account};
 use crate::{net, storage};
 
 pub(super) mod guide;
+mod layout;
+
+pub(super) use layout::Filter;
 
 pub(super) const CHANNELS_WIDTH: f32 = 380.0;
 const CHANNEL_ROW_HEIGHT: f32 = 64.0;
@@ -52,17 +55,19 @@ pub(super) struct Tv {
     /// The playlist's path or address.
     source: String,
     list: Arc<ChannelList>,
-    /// The list's groups with their channel counts, worked out once.
-    groups: Rc<Vec<(String, usize)>>,
-    /// The sidebar's channels for a (search, group), kept until they change.
+    /// Favourites, and the categories' order and which are hidden.
+    layout: layout::Layout,
+    /// The sidebar's channels for a (search, filter), kept until they change.
     visible_cache: RefCell<Option<(VisibleKey, Rc<Vec<usize>>)>>,
     current: usize,
+    /// The channel watched before this one, to go back to.
+    previous: Option<usize>,
     guide: GuideState,
     logos: HashMap<String, Logo>,
     logo_queue: Vec<(String, PathBuf)>,
     fetching_logos: bool,
     page: Page,
-    group: Option<String>,
+    filter: Filter,
     search: Entity<TextField>,
     list_scroll: UniformListScrollHandle,
     schedule_scroll: ScrollHandle,
@@ -74,8 +79,9 @@ pub(super) struct Tv {
     _ticker: Task<()>,
 }
 
-/// What the sidebar's channels were picked by: the search and the group.
-type VisibleKey = (String, Option<String>);
+/// What the sidebar's channels were picked by: the search, the filter, and
+/// the layout's revision.
+type VisibleKey = (String, Filter, u64);
 
 enum GuideState {
     /// The playlist names no guide.
@@ -95,6 +101,7 @@ enum Logo {
 enum Page {
     Channels,
     Groups,
+    EditGroups,
     /// A channel's schedule, by index.
     Schedule(usize),
 }
@@ -114,26 +121,21 @@ impl Tv {
     /// The channels the search and group let through, by index.
     fn visible(&self, query: &str) -> Rc<Vec<usize>> {
         let query = query.trim().to_lowercase();
-        let key = (query, self.group.clone());
+        let key = (query, self.filter.clone(), self.layout.revision);
         if let Some((cached, rows)) = self.visible_cache.borrow().as_ref()
             && *cached == key
         {
             return rows.clone();
         }
         let query = key.0.as_str();
-        let rows: Vec<usize> = self
-            .list
-            .channels
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| self.group.is_none() || c.group == self.group)
-            .filter(|(_, c)| {
-                query.is_empty()
-                    || c.name.to_lowercase().contains(query)
+        let mut rows = self.filtered();
+        if !query.is_empty() {
+            rows.retain(|&i| {
+                let c = &self.list.channels[i];
+                c.name.to_lowercase().contains(query)
                     || c.group.as_deref().is_some_and(|g| g.to_lowercase().contains(query))
-            })
-            .map(|(i, _)| i)
-            .collect();
+            });
+        }
         let rows = Rc::new(rows);
         *self.visible_cache.borrow_mut() = Some((key, rows.clone()));
         rows
@@ -279,20 +281,20 @@ impl PlayerView {
                 }
             }
         });
+        let layout = layout::Layout::new(&list, storage::load_layout(&source));
         self.tv = Some(Tv {
             source,
-            groups: Rc::new(
-                list.group_counts().into_iter().map(|(g, n)| (g.to_owned(), n)).collect(),
-            ),
+            layout,
             visible_cache: RefCell::new(None),
             list: Arc::new(list),
             current,
+            previous: None,
             guide: GuideState::None,
             logos: HashMap::new(),
             logo_queue: Vec::new(),
             fetching_logos: false,
             page: Page::Channels,
-            group: None,
+            filter: Filter::All,
             search,
             list_scroll: UniformListScrollHandle::new(),
             schedule_scroll: ScrollHandle::new(),
@@ -305,9 +307,7 @@ impl PlayerView {
         self.play_channel(current, cx);
         // Show the channels to pick from.
         self.panel = Panel::Playlist;
-        if let Some(tv) = self.tv.as_ref() {
-            tv.list_scroll.scroll_to_item(current, ScrollStrategy::Center);
-        }
+        self.scroll_to_channel(current, cx);
     }
 
     fn load_guide(&mut self, cx: &mut Context<Self>) {
@@ -339,6 +339,9 @@ impl PlayerView {
         self.clear_failure();
         let Some(tv) = self.tv.as_mut() else { return };
         let Some(channel) = tv.list.channels.get(index).cloned() else { return };
+        if tv.current != index {
+            tv.previous = Some(tv.current);
+        }
         tv.current = index;
         storage::save_last_channel(&tv.source, &channel.url);
         let now = tv.now_next(&channel, epg::now()).0.map(|p| p.title.clone());
@@ -357,14 +360,39 @@ impl PlayerView {
         cx.notify();
     }
 
-    /// Next or previous channel, wrapping around.
+    /// Next or previous channel in the list as it's filtered and ordered,
+    /// wrapping around.
     pub(super) fn step_channel(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(tv) = self.tv.as_ref() else { return };
-        let count = tv.list.channels.len() as isize;
-        let next = (tv.current as isize + delta).rem_euclid(count.max(1)) as usize;
+        let rows = tv.filtered();
+        let next = match rows.iter().position(|&i| i == tv.current) {
+            Some(at) => rows[(at as isize + delta).rem_euclid(rows.len() as isize) as usize],
+            None => rows.first().copied().unwrap_or(tv.current),
+        };
         self.play_channel(next, cx);
-        if let Some(tv) = self.tv.as_ref() {
-            tv.list_scroll.scroll_to_item(next, ScrollStrategy::Center);
+        self.scroll_to_channel(next, cx);
+    }
+
+    /// Stars or unstars the channel playing.
+    pub(super) fn favourite_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.tv.as_ref().map(|tv| tv.current) {
+            self.toggle_favourite(current, cx);
+        }
+    }
+
+    /// Back to the channel watched before this one.
+    pub(super) fn previous_channel(&mut self, cx: &mut Context<Self>) {
+        let Some(previous) = self.tv.as_ref().and_then(|tv| tv.previous) else { return };
+        self.play_channel(previous, cx);
+        self.scroll_to_channel(previous, cx);
+    }
+
+    /// Brings a channel into view in the sidebar, if it's listed there.
+    fn scroll_to_channel(&self, index: usize, cx: &App) {
+        let Some(tv) = self.tv.as_ref() else { return };
+        let query = tv.search.read(cx).text().to_owned();
+        if let Some(row) = tv.visible(&query).iter().position(|&i| i == index) {
+            tv.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
     }
 
@@ -398,6 +426,7 @@ impl PlayerView {
     pub(super) fn forget_source(&mut self, source: &str, guide_urls: &[String]) {
         storage::forget_recent(&mut self.recent, std::path::Path::new(source));
         storage::forget_last_channel(source);
+        storage::forget_layout(source);
         let account_guide = Account::from_url(source).map(|a| a.guide_url());
         let cached = std::iter::once(net::cache_path("playlists", source, "m3u")).chain(
             guide_urls
@@ -532,6 +561,7 @@ impl PlayerView {
         let body = match page {
             Page::Channels => self.channel_list(cx),
             Page::Groups => self.group_list(cx),
+            Page::EditGroups => self.edit_groups(cx),
             Page::Schedule(index) => self.schedule(index, cx),
         };
 
@@ -630,8 +660,8 @@ impl PlayerView {
         } else {
             format!("{} of {total} channels{guide_note}", visible.len())
         };
-        let has_groups = !tv.groups.is_empty();
-        let group_label = tv.group.clone().unwrap_or_else(|| "All channels".to_owned());
+        let has_groups = tv.has_choices();
+        let group_label = tv.filter.label("All channels");
         let search = tv.search.clone();
         let scroll = tv.list_scroll.clone();
         let bar = scroll.0.borrow().base_handle.clone();
@@ -788,6 +818,7 @@ impl PlayerView {
             return div().into_any_element();
         };
         let current = tv.current == index;
+        let favourite = tv.layout.is_favourite(&channel.url);
         let has_guide = tv.guide().is_some();
         let (now, next) = tv.now_next(&channel, now_time);
         let now = now.cloned();
@@ -853,6 +884,22 @@ impl PlayerView {
                         )
                     })),
             )
+            // A favourite's star stays; the rest show one on hover.
+            .child(
+                div()
+                    .when(!favourite, |el| el.invisible().group_hover("channel", |s| s.visible()))
+                    .child(
+                        icon_button(
+                            ElementId::named_usize("favourite", index),
+                            if favourite { Icon::StarFilled } else { Icon::Star },
+                            14.,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_favourite(index, cx);
+                        })),
+                    ),
+            )
             .when(has_guide, |el| {
                 el.child(
                     div().invisible().group_hover("channel", |s| s.visible()).child(
@@ -870,18 +917,18 @@ impl PlayerView {
 
     fn group_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tv) = self.tv.as_ref() else { return div().into_any_element() };
-        let mut counts: Vec<(Option<String>, usize)> = vec![(None, tv.list.channels.len())];
-        counts.extend(tv.groups.iter().map(|(g, n)| (Some(g.clone()), *n)));
-        let selected = tv.group.clone();
-        let header = self.panel_header(
-            "Groups",
-            format!("{} groups", counts.len() - 1),
-            Some(Page::Channels),
-            cx,
-        );
-        let rows = counts.into_iter().enumerate().map(|(i, (group, count))| {
-            let chosen = group == selected;
-            let label = group.clone().unwrap_or_else(|| "All channels".to_owned());
+        let choices = tv.filter_choices();
+        let selected = tv.filter.clone();
+        let editable = tv.layout.shown.len() + tv.layout.hidden_count() > 0;
+        let subtitle = match tv.layout.hidden_count() {
+            0 => format!("{} categories", tv.layout.shown.len()),
+            n => format!("{} categories · {n} hidden", tv.layout.shown.len()),
+        };
+        let header = self.panel_header("Categories", subtitle, Some(Page::Channels), cx);
+        let rows = choices.into_iter().enumerate().map(|(i, (filter, count))| {
+            let chosen = filter == selected;
+            let label = filter.label("All channels");
+            let favourites = filter == Filter::Favourites;
             div()
                 .id(ElementId::named_usize("group", i))
                 .flex()
@@ -894,16 +941,42 @@ impl PlayerView {
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::hover()))
                 .when(chosen, |el| el.bg(theme::selected()))
+                .when(favourites, |el| el.child(icon(Icon::StarFilled, 12.)))
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(label))
                 .child(div().text_xs().text_color(theme::text_muted()).child(count.to_string()))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_filter(filter.clone());
                     if let Some(tv) = this.tv.as_mut() {
-                        tv.group = group.clone();
                         tv.page = Page::Channels;
-                        tv.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     }
                     cx.notify();
                 }))
+        });
+        let edit = editable.then(|| {
+            div().flex_none().px_4().py_3().border_t_1().border_color(rgba(0xffffff14)).child(
+                div()
+                    .id("groups-edit")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_3()
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(theme::hover())
+                    .hover(|s| s.bg(theme::pressed()))
+                    .child(icon(Icon::Grip, 14.))
+                    .child("Hide & Reorder Categories")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tv) = this.tv.as_mut() {
+                            tv.page = Page::EditGroups;
+                        }
+                        cx.notify();
+                    })),
+            )
         });
         div()
             .flex()
@@ -922,6 +995,7 @@ impl PlayerView {
                     .gap(px(2.))
                     .children(rows),
             )
+            .children(edit)
             .into_any_element()
     }
 

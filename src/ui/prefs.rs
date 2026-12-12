@@ -412,6 +412,16 @@ fn keyboard() -> Vec<AnyElement> {
             ],
         ),
         group(
+            "Live TV",
+            vec![
+                shortcut_row("Programme guide", keys(&["Tab", "G"])),
+                shortcut_row("Channel list", keys(&["P"])),
+                shortcut_row("Previous / next channel", keys(&["PgUp", "PgDn"])),
+                shortcut_row("Last channel watched", keys(&["B"])),
+                shortcut_row("Favourite this channel", with_secondary("D")),
+            ],
+        ),
+        group(
             "Window",
             vec![
                 shortcut_row("Playlist", keys(&["P"])),

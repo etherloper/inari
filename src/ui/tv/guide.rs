@@ -20,7 +20,7 @@ use gpui::{
     ease_out_quint, prelude::FluentBuilder, px, relative, rgba, uniform_list,
 };
 
-use super::{GuideState, channel_logo};
+use super::{Filter, GuideState, channel_logo};
 use crate::assets::Icon;
 use crate::epg::{self, Programme};
 use crate::iptv::Channel;
@@ -51,6 +51,7 @@ pub(in crate::ui) fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some(CONTEXT);
     vec![
         KeyBinding::new("escape", CloseGuide, ctx),
+        KeyBinding::new("tab", CloseGuide, ctx),
         KeyBinding::new("left", GuideEarlier, ctx),
         KeyBinding::new("right", GuideLater, ctx),
         KeyBinding::new("home", GuideNow, ctx),
@@ -113,7 +114,8 @@ fn matches(p: &Programme, query: &str) -> bool {
 #[derive(Clone, PartialEq)]
 struct RowsKey {
     query: String,
-    group: Option<String>,
+    filter: Filter,
+    layout: u64,
     guide: usize,
 }
 
@@ -124,6 +126,8 @@ pub(in crate::ui) struct Grid {
     /// The programme open in the details, as (channel, start).
     selected: Option<(usize, i64)>,
     groups_open: bool,
+    /// When a press outside the menu last closed it.
+    groups_closed_at: Option<std::time::Instant>,
     focus: FocusHandle,
     search: Entity<TextField>,
     group_search: Entity<TextField>,
@@ -135,6 +139,10 @@ pub(in crate::ui) struct Grid {
 }
 
 impl Grid {
+    pub(in crate::ui) fn scroll_to_top(&mut self) {
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     fn query(&self, cx: &gpui::App) -> String {
         self.search.read(cx).text().trim().to_lowercase()
     }
@@ -166,6 +174,7 @@ impl PlayerView {
             scroll: UniformListScrollHandle::new(),
             selected: None,
             groups_open: false,
+            groups_closed_at: None,
             focus,
             search,
             group_search,
@@ -247,7 +256,8 @@ impl PlayerView {
         let guide = tv.guide();
         let key = RowsKey {
             query: grid.query(cx),
-            group: tv.group.clone(),
+            filter: tv.filter.clone(),
+            layout: tv.layout.revision,
             guide: guide.map_or(0, |g| g as *const _ as usize),
         };
         if let Some((cached, rows)) = grid.rows.borrow().as_ref()
@@ -257,20 +267,15 @@ impl PlayerView {
         }
         let now = epg::now();
         let query = key.query.as_str();
-        let rows: Vec<usize> = tv
-            .list
-            .channels
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| key.group.is_none() || c.group == key.group)
-            .filter(|(_, c)| {
+        let mut rows = tv.filtered();
+        if !query.is_empty() {
+            rows.retain(|&i| {
+                let c = &tv.list.channels[i];
                 let schedule = guide.map_or(&[][..], |g| g.schedule(c));
-                query.is_empty()
-                    || c.name.to_lowercase().contains(query)
+                c.name.to_lowercase().contains(query)
                     || schedule.iter().any(|p| p.stop > now && matches(p, query))
-            })
-            .map(|(i, _)| i)
-            .collect();
+            });
+        }
         let rows = Rc::new(rows);
         *grid.rows.borrow_mut() = Some((key, rows.clone()));
         rows
@@ -458,8 +463,8 @@ impl PlayerView {
         } else {
             format!("{shown} of {total} channels")
         };
-        let group_label = tv.group.clone().unwrap_or_else(|| "All categories".to_owned());
-        let has_groups = !tv.groups.is_empty();
+        let group_label = tv.filter.label("All categories");
+        let has_groups = tv.has_choices();
         let groups_open = grid.groups_open;
         let search = grid.search.clone();
         let searching = !search.read(cx).text().is_empty();
@@ -535,6 +540,13 @@ impl PlayerView {
                         .child(icon(Icon::ChevronRight, 12.))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let Some(grid) = this.grid_mut() else { return };
+                            // The press that lands here has just closed the
+                            // menu (it was outside it): leave it closed.
+                            if grid.groups_closed_at.take().is_some_and(|at| {
+                                at.elapsed() < std::time::Duration::from_millis(400)
+                            }) {
+                                return;
+                            }
                             grid.groups_open = !grid.groups_open;
                             if grid.groups_open {
                                 let field = grid.group_search.clone();
@@ -613,6 +625,7 @@ impl PlayerView {
             return div().into_any_element();
         };
         let current = tv.current == index;
+        let favourite = tv.layout.is_favourite(&channel.url);
         let all: &[Programme] = tv.guide().map_or(&[][..], |g| g.schedule(&channel));
         let first = all.partition_point(|p| p.stop <= start);
         let schedule: Vec<Programme> =
@@ -627,6 +640,7 @@ impl PlayerView {
 
         let cell = div()
             .id(ElementId::named_usize("guide-channel", index))
+            .group("guide-channel")
             .w(px(CHANNEL_COLUMN))
             .h_full()
             .flex_none()
@@ -643,6 +657,7 @@ impl PlayerView {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
                     .min_w_0()
                     .gap(px(1.))
                     .child(
@@ -676,6 +691,24 @@ impl PlayerView {
                             el
                         }
                     }),
+            )
+            // A favourite's star stays; the rest show one on hover.
+            .child(
+                div()
+                    .when(!favourite, |el| {
+                        el.invisible().group_hover("guide-channel", |s| s.visible())
+                    })
+                    .child(
+                        icon_button(
+                            ElementId::named_usize("guide-favourite", index),
+                            if favourite { Icon::StarFilled } else { Icon::Star },
+                            12.,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_favourite(index, cx);
+                        })),
+                    ),
             )
             .on_click(
                 cx.listener(move |this, _, window, cx| this.watch_from_guide(index, window, cx)),
@@ -1097,17 +1130,15 @@ impl PlayerView {
         let filter = grid.group_search.read(cx).text().trim().to_lowercase();
         let scroll = grid.groups_scroll.clone();
         let bar = scroll.0.borrow().base_handle.clone();
-        let mut groups: Vec<(Option<String>, usize)> = Vec::new();
-        if filter.is_empty() {
-            groups.push((None, tv.list.channels.len()));
-        }
-        groups.extend(
-            tv.groups
-                .iter()
-                .filter(|(g, _)| filter.is_empty() || g.to_lowercase().contains(&filter))
-                .map(|(g, n)| (Some(g.clone()), *n)),
-        );
-        let selected = tv.group.clone();
+        let groups: Vec<(Filter, usize)> = tv
+            .filter_choices()
+            .into_iter()
+            .filter(|(choice, _)| match choice {
+                Filter::Group(g) => filter.is_empty() || g.to_lowercase().contains(&filter),
+                Filter::All | Filter::Favourites => filter.is_empty(),
+            })
+            .collect();
+        let selected = tv.filter.clone();
         let count = groups.len();
         let groups = Rc::new(groups);
         let height = (count as f32 * GROUP_ROW).min(GROUP_LIST_HEIGHT);
@@ -1120,7 +1151,8 @@ impl PlayerView {
                     .filter_map(|i| groups.get(i).cloned().map(|g| (i, g)))
                     .map(|(i, (group, count))| {
                         let chosen = group == selected;
-                        let label = group.clone().unwrap_or_else(|| "All categories".to_owned());
+                        let label = group.label("All categories");
+                        let favourites = group == Filter::Favourites;
                         div()
                             .id(ElementId::named_usize("guide-group", i))
                             .w_full()
@@ -1144,6 +1176,7 @@ impl PlayerView {
                                             el.hover(|s| s.bg(theme::hover()))
                                         }
                                     })
+                                    .when(favourites, |el| el.child(icon(Icon::StarFilled, 12.)))
                                     .child(div().flex_1().min_w_0().truncate().child(label))
                                     .child(
                                         div()
@@ -1179,13 +1212,14 @@ impl PlayerView {
                         if filter.is_empty() {
                             return None;
                         }
-                        tv.groups
+                        tv.layout
+                            .shown
                             .iter()
                             .find(|(g, _)| g.to_lowercase().contains(&filter))
-                            .map(|(g, _)| g.clone())
+                            .map(|(g, _)| Filter::Group(g.clone()))
                     });
                     if let Some(group) = first {
-                        this.pick_group(Some(group), window, cx);
+                        this.pick_group(group, window, cx);
                     }
                 }))
                 .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_groups(window, cx)))
@@ -1236,14 +1270,13 @@ impl PlayerView {
         .into_any_element()
     }
 
-    fn pick_group(&mut self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tv) = self.tv.as_mut() {
-            tv.group = group;
-            if let Some(grid) = tv.grid.as_mut() {
-                grid.scroll.scroll_to_item(0, ScrollStrategy::Top);
-            }
-        }
+    fn pick_group(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_filter(filter);
         self.close_groups(window, cx);
+        // Picking isn't a press outside the menu to undo.
+        if let Some(grid) = self.grid_mut() {
+            grid.groups_closed_at = None;
+        }
     }
 
     fn close_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1251,6 +1284,7 @@ impl PlayerView {
             && grid.groups_open
         {
             grid.groups_open = false;
+            grid.groups_closed_at = Some(std::time::Instant::now());
             let focus = grid.focus.clone();
             window.focus(&focus);
             cx.notify();

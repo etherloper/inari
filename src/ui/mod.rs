@@ -71,6 +71,8 @@ actions!(
         TogglePlaylist,
         ToggleTracks,
         ToggleGuide,
+        PreviousChannel,
+        ToggleFavourite,
         Screenshot,
         OpenSettings,
         Quit,
@@ -120,6 +122,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("p", TogglePlaylist, ctx),
         KeyBinding::new("t", ToggleTracks, ctx),
         KeyBinding::new("g", ToggleGuide, ctx),
+        KeyBinding::new("tab", ToggleGuide, ctx),
+        KeyBinding::new("b", PreviousChannel, ctx),
+        KeyBinding::new("secondary-d", ToggleFavourite, ctx),
         KeyBinding::new("s", Screenshot, ctx),
         KeyBinding::new("secondary-q", Quit, ctx),
         KeyBinding::new("secondary-,", OpenSettings, ctx),
@@ -1038,6 +1043,8 @@ impl PlayerView {
             .on_action(
                 cx.listener(|this, _: &ToggleGuide, window, cx| this.toggle_guide(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &PreviousChannel, _, cx| this.previous_channel(cx)))
+            .on_action(cx.listener(|this, _: &ToggleFavourite, _, cx| this.favourite_current(cx)))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| {
                 if this.tv.is_some() {
                     return this.step_channel(1, cx);
