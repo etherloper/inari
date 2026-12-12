@@ -465,6 +465,9 @@ impl Player {
             // Keep a few minutes of a live stream to go back over (mpv's
             // default is 50 MiB).
             ("demuxer-max-back-bytes", "256MiB"),
+            // Join a live HLS stream at its newest segment, not three back
+            // (FFmpeg's default), so a channel starts at live.
+            ("demuxer-lavf-o", "live_start_index=-1"),
         ];
         let embedded = matches!(target, VideoTarget::Window(_));
         let wid = match &target {
@@ -883,8 +886,11 @@ impl Player {
     }
 
     pub fn seek_relative(&mut self, seconds: f64) {
+        // A live stream's keyframes can be far apart, so a quick seek lands
+        // seconds off: seek exactly there instead.
+        let mode = if self.state.is_live() { "relative+exact" } else { "relative" };
         if self.live_seek(seconds) {
-            self.run(&["seek", &seconds.to_string(), "relative"]);
+            self.run(&["seek", &seconds.to_string(), mode]);
         }
     }
 
@@ -932,7 +938,7 @@ impl Player {
     pub fn go_live(&mut self) {
         let Some(lag) = self.state.live_lag.take() else { return };
         if let Some((_, end)) = self.state.seekable {
-            self.run(&["seek", &(end - lag).to_string(), "absolute"]);
+            self.run(&["seek", &(end - lag).to_string(), "absolute+exact"]);
         }
         self.set_paused(false);
     }
