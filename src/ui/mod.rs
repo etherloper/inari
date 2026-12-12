@@ -843,8 +843,10 @@ impl PlayerView {
             let (icon, sign) =
                 if seconds < 0.0 { (Icon::Rewind, "−") } else { (Icon::Forward, "+") };
             let target = p.state.position.map(|pos| {
+                // min/max rather than clamp: a live stream's length can be
+                // missing or odd, and clamp panics on a bad range.
                 let end = p.state.duration.unwrap_or(f64::MAX);
-                (pos + seconds).clamp(0.0, end)
+                (pos + seconds).min(end).max(0.0)
             });
             let mut osd = Osd::new(icon, format!("{sign}{} seconds", seconds.abs()));
             if let (Some(target), Some(duration)) = (target, p.state.duration)

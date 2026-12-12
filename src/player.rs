@@ -611,7 +611,9 @@ impl Player {
                 {
                     // Once could be a better guess at a file's length;
                     // again is a live stream moving on.
-                    self.duration_growth += 1;
+                    // Saturating: a live stream grows all evening, and a
+                    // u8 would overflow (a panic in debug builds).
+                    self.duration_growth = self.duration_growth.saturating_add(1);
                     state.growing |= self.duration_growth >= 2;
                 }
             }
