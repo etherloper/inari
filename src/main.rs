@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use gpui::{Application, Menu, MenuItem};
 
 fn main() {
+    record_crashes();
     // Files passed on the command line (or via "Open with") start playing.
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
@@ -64,4 +65,25 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+/// Inari has no console on Windows, so a panic would close it without a
+/// word: write what happened to `crash.log` in the data folder as well.
+fn record_crashes() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        let Some(file) = storage::data_dir().map(|dir| dir.join("crash.log")) else { return };
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let report = format!(
+            "Inari {} crashed (Unix time {seconds}) on thread '{thread}':\n{info}\n\n{backtrace}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = std::fs::create_dir_all(file.parent().unwrap_or(&file));
+        let _ = std::fs::write(&file, report);
+    }));
 }
