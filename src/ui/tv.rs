@@ -236,6 +236,7 @@ impl PlayerView {
                     Ok(Some(list)) => this.start_tv(source, list, cx),
                     Ok(None) => {
                         this.tv = None;
+                        this.clear_failure();
                         if let Some(player) = this.player.as_mut() {
                             player.open(&[target], false);
                         }
@@ -335,6 +336,7 @@ impl PlayerView {
     }
 
     pub(super) fn play_channel(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.clear_failure();
         let Some(tv) = self.tv.as_mut() else { return };
         let Some(channel) = tv.list.channels.get(index).cloned() else { return };
         tv.current = index;

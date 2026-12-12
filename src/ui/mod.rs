@@ -2,6 +2,7 @@
 //! lives in `view.rs`.
 
 mod dock;
+mod failure;
 mod hold;
 mod open_dialog;
 mod osd;
@@ -254,6 +255,9 @@ pub struct PlayerView {
     /// is drawn (see `glide_download`).
     download_started: Option<Instant>,
     download_fill: Cell<(f32, Instant)>,
+    /// Why the channel or stream isn't playing, over the picture.
+    failure: Option<failure::Failure>,
+    reconnect: failure::Reconnect,
     osd: Option<Osd>,
     osd_phase: OsdPhase,
     /// Bumped whenever the OSD starts fading in or out, restarting the animation.
@@ -399,6 +403,8 @@ impl PlayerView {
             update_task: None,
             download_started: None,
             download_fill: Cell::new((0.0, Instant::now())),
+            failure: None,
+            reconnect: failure::Reconnect::default(),
             osd: None,
             osd_phase: OsdPhase::Entering,
             osd_generation: 0,
@@ -495,6 +501,7 @@ impl PlayerView {
     fn on_notice(&mut self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
         match notice {
             Notice::StartFile => {
+                self.reconnect.starting();
                 if let Some(old) = self.frame.take() {
                     self.retired.push(old);
                 }
@@ -502,6 +509,7 @@ impl PlayerView {
             }
             Notice::FileLoaded => {
                 self.finish_opening(cx);
+                self.playback_recovered();
                 // While TV plays, the playlist is what's worth reopening.
                 let path = self
                     .tv_source()
@@ -524,22 +532,8 @@ impl PlayerView {
                     }
                 }
             }
-            Notice::PlaybackError(error) => {
-                self.finish_opening(cx);
-                self.show_osd(
-                    Osd::new(
-                        Icon::Alert,
-                        if self.tv.is_some() {
-                            "Couldn't play this channel"
-                        } else {
-                            "Couldn't play this file"
-                        },
-                    )
-                    .value(error)
-                    .error(),
-                    cx,
-                );
-            }
+            Notice::PlaybackError(error) => self.playback_failed(Some(error), cx),
+            Notice::StreamEnded => self.playback_failed(None, cx),
             Notice::Shutdown => cx.quit(),
         }
         let title =
@@ -555,6 +549,7 @@ impl PlayerView {
         }
         self.tv = None;
         self.playlist_task = None;
+        self.clear_failure();
         self.finish_opening(cx);
         self.resize_to_video = false;
         self.panel = Panel::None;
@@ -679,6 +674,8 @@ impl PlayerView {
         if !media.is_empty() {
             if !append {
                 self.tv = None;
+                self.failure = None;
+                self.reconnect = failure::Reconnect::default();
             }
             let idle = player.state.idle;
             player.open(&media, append);

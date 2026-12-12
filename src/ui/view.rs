@@ -609,7 +609,8 @@ impl Render for PlayerView {
         let Some(state) = state else { return root.children(title_bar) };
 
         root.child(self.video_layer(Some(&state)))
-            .when(idle && !self.opening, |el| el.child(self.welcome(cx)))
+            .when(idle && !self.opening && self.failure.is_none(), |el| el.child(self.welcome(cx)))
+            .children(self.failure_card(cx))
             .when(self.loading_playlist(), |el| el.child(loading_note("Loading channels…")))
             .when(controls_up, |el| {
                 let generation = self.controls_generation;

@@ -307,6 +307,8 @@ pub enum Notice {
     StartFile,
     VideoSizeChanged,
     PlaybackError(String),
+    /// A live stream or channel came to an end: it dropped.
+    StreamEnded,
     Shutdown,
 }
 
@@ -333,6 +335,7 @@ enum Prop {
     SubVisibility,
     VoConfigured,
     CacheState,
+    EofReached,
 }
 
 const OBSERVED: &[(Prop, &str, Format)] = &[
@@ -357,6 +360,7 @@ const OBSERVED: &[(Prop, &str, Format)] = &[
     (Prop::SubVisibility, "sub-visibility", Format::Flag),
     (Prop::VoConfigured, "vo-configured", Format::Flag),
     (Prop::CacheState, "demuxer-cache-state", Format::None),
+    (Prop::EofReached, "eof-reached", Format::Flag),
 ];
 
 /// A live stream's seek bar appears once this much can be gone back over.
@@ -388,6 +392,8 @@ pub struct Player {
     resume_options: Vec<(&'static str, String)>,
     /// How many times the length has grown while playing.
     duration_growth: u8,
+    /// What was last opened in place of everything else, to open again.
+    source: Option<String>,
 }
 
 /// The options that make files resume where they were left.
@@ -511,6 +517,7 @@ impl Player {
             rotation: 0,
             embedded,
             duration_growth: 0,
+            source: None,
             channel: false,
             resume_options: config
                 .options
@@ -620,6 +627,13 @@ impl Player {
             Prop::Path => state.path = string(value),
             Prop::IdleActive => state.idle = flag(&value),
             Prop::VoConfigured => state.video_ready = flag(&value),
+            Prop::EofReached => {
+                // keep-open holds a finished file; a live stream finishing
+                // means it dropped.
+                if flag(&value) && (self.channel || state.is_live()) {
+                    return Some(Notice::StreamEnded);
+                }
+            }
             Prop::PlaylistPos => {
                 state.playlist_pos = match value {
                     PropertyValue::Int(i) => usize::try_from(i).ok(),
@@ -771,6 +785,9 @@ impl Player {
             self.leave_channels();
         }
         let append = append && !self.state.idle;
+        if !append {
+            self.source = paths.first().map(|p| p.to_string_lossy().into_owned());
+        }
         for (i, path) in paths.iter().enumerate() {
             let path = path.to_string_lossy();
             let mode = if i == 0 && !append { "replace" } else { "append-play" };
@@ -791,14 +808,28 @@ impl Player {
             }
         }
         self.set_string("force-media-title", name);
+        self.source = Some(url.to_owned());
         self.run(&["loadfile", url, "replace"]);
         self.set_paused(false);
+    }
+
+    /// Opens what was last opened again, as after it failed or dropped.
+    pub fn reopen(&mut self) {
+        let Some(source) = self.source.clone() else { return };
+        self.run(&["loadfile", &source, "replace"]);
+        self.set_paused(false);
+    }
+
+    /// The URL or file last opened in place of everything else.
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
     }
 
     /// Stops playing, back to the empty player.
     pub fn stop(&mut self) {
         self.save_position();
         self.leave_channels();
+        self.source = None;
         self.run(&["stop"]);
     }
 

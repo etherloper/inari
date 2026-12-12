@@ -1104,7 +1104,7 @@ fn about_links(repo: &str) -> AnyElement {
 }
 
 /// The one button worth drawing the eye to: solid white, with an icon.
-fn primary_button(
+pub(super) fn primary_button(
     id: &'static str,
     glyph: Icon,
     label: &'static str,
