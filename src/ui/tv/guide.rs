@@ -36,6 +36,9 @@ actions!(
         GuideEarlier,
         GuideLater,
         GuideNow,
+        GuideUp,
+        GuideDown,
+        GuideEnter,
         FocusSearch,
         LeaveSearch,
         CloseGroups,
@@ -55,6 +58,9 @@ pub(in crate::ui) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("left", GuideEarlier, ctx),
         KeyBinding::new("right", GuideLater, ctx),
         KeyBinding::new("home", GuideNow, ctx),
+        KeyBinding::new("up", GuideUp, ctx),
+        KeyBinding::new("down", GuideDown, ctx),
+        KeyBinding::new("enter", GuideEnter, ctx),
         KeyBinding::new("secondary-f", FocusSearch, ctx),
         KeyBinding::new("escape", LeaveSearch, Some(SEARCH_CONTEXT)),
         KeyBinding::new("enter", LeaveSearch, Some(SEARCH_CONTEXT)),
@@ -125,6 +131,8 @@ pub(in crate::ui) struct Grid {
     scroll: UniformListScrollHandle,
     /// The programme open in the details, as (channel, start).
     selected: Option<(usize, i64)>,
+    /// The channel the arrow keys are on, by index.
+    cursor: Option<usize>,
     groups_open: bool,
     /// When a press outside the menu last closed it.
     groups_closed_at: Option<std::time::Instant>,
@@ -141,6 +149,19 @@ pub(in crate::ui) struct Grid {
 impl Grid {
     pub(in crate::ui) fn scroll_to_top(&mut self) {
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// Scrolls just enough to show a row, as arrow keys in a list do.
+    fn reveal_row(&self, row: usize) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let view = handle.bounds().size.height / px(1.);
+        let top = -handle.offset().y / px(1.);
+        let row_top = row as f32 * ROW_HEIGHT;
+        if row_top < top {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+        } else if row_top + ROW_HEIGHT > top + view {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Bottom);
+        }
     }
 
     fn query(&self, cx: &gpui::App) -> String {
@@ -173,6 +194,7 @@ impl PlayerView {
             start: start_before(epg::now()),
             scroll: UniformListScrollHandle::new(),
             selected: None,
+            cursor: None,
             groups_open: false,
             groups_closed_at: None,
             focus,
@@ -186,6 +208,9 @@ impl PlayerView {
         let Some(tv) = self.tv.as_mut() else { return };
         tv.grid = Some(grid);
         let current = tv.current;
+        if let Some(grid) = tv.grid.as_mut() {
+            grid.cursor = Some(current);
+        }
         let rows = self.grid_rows(cx);
         if let Some(row) = rows.iter().position(|&i| i == current)
             && let Some(grid) = self.tv.as_ref().and_then(|tv| tv.grid.as_ref())
@@ -289,9 +314,63 @@ impl PlayerView {
     fn select_programme(&mut self, pick: Option<(usize, i64)>, cx: &mut Context<Self>) {
         if let Some(grid) = self.grid_mut() {
             grid.selected = pick;
+            if let Some((channel, _)) = pick {
+                grid.cursor = Some(channel);
+            }
             grid.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         cx.notify();
+    }
+
+    /// The programme on a channel at the guide's time: now, or the left
+    /// edge when that's later. Else the next one.
+    fn programme_at(&self, index: usize) -> Option<i64> {
+        let tv = self.tv.as_ref()?;
+        let grid = tv.grid.as_ref()?;
+        let channel = tv.list.channels.get(index)?;
+        let schedule = tv.guide()?.schedule(channel);
+        let time = epg::now().max(grid.start);
+        let at = schedule.partition_point(|p| p.stop <= time);
+        schedule.get(at).map(|p| p.start)
+    }
+
+    /// Up or down a channel. With a programme's details open, they follow
+    /// to the same time on the new channel.
+    fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let rows = self.grid_rows(cx);
+        if rows.is_empty() {
+            return;
+        }
+        let Some(grid) = self.tv.as_ref().and_then(|tv| tv.grid.as_ref()) else { return };
+        let row = match grid.cursor.and_then(|c| rows.iter().position(|&i| i == c)) {
+            Some(row) => (row as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        let index = rows[row];
+        let details_open = grid.selected.is_some();
+        let pick = details_open.then(|| self.programme_at(index).map(|start| (index, start)));
+        let Some(grid) = self.grid_mut() else { return };
+        grid.cursor = Some(index);
+        if let Some(pick) = pick {
+            grid.selected = pick;
+            grid.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        grid.reveal_row(row);
+        cx.notify();
+    }
+
+    /// Enter: a channel's programme details, and from them, watching it.
+    fn guide_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(grid) = self.tv.as_ref().and_then(|tv| tv.grid.as_ref()) else { return };
+        let Some(index) = grid.cursor else { return };
+        if grid.selected.is_some_and(|(channel, _)| channel == index) {
+            return self.watch_from_guide(index, window, cx);
+        }
+        match self.programme_at(index) {
+            Some(start) => self.select_programme(Some((index, start)), cx),
+            // Nothing to show about it: just watch it.
+            None => self.watch_from_guide(index, window, cx),
+        }
     }
 
     pub(in crate::ui) fn guide_overlay(
@@ -424,6 +503,11 @@ impl PlayerView {
                 }))
                 .on_action(cx.listener(|this, _: &GuideEarlier, _, cx| this.shift_guide(-STEP, cx)))
                 .on_action(cx.listener(|this, _: &GuideLater, _, cx| this.shift_guide(STEP, cx)))
+                .on_action(cx.listener(|this, _: &GuideUp, _, cx| this.move_cursor(-1, cx)))
+                .on_action(cx.listener(|this, _: &GuideDown, _, cx| this.move_cursor(1, cx)))
+                .on_action(
+                    cx.listener(|this, _: &GuideEnter, window, cx| this.guide_enter(window, cx)),
+                )
                 .on_action(cx.listener(|this, _: &GuideNow, _, cx| {
                     this.guide_to(start_before(epg::now()), cx)
                 }))
@@ -625,6 +709,7 @@ impl PlayerView {
             return div().into_any_element();
         };
         let current = tv.current == index;
+        let cursor = tv.grid.as_ref().and_then(|g| g.cursor) == Some(index);
         let favourite = tv.layout.is_favourite(&channel.url);
         let all: &[Programme] = tv.guide().map_or(&[][..], |g| g.schedule(&channel));
         let first = all.partition_point(|p| p.stop <= start);
@@ -852,7 +937,7 @@ impl PlayerView {
             .border_b_1()
             .border_color(rgba(0xffffff0f))
             .relative()
-            .when(current, |el| el.bg(rgba(0xffffff0f)))
+            .when(current || cursor, |el| el.bg(rgba(0xffffff0f)))
             .child(cell)
             .child(strip)
             // The channel playing: a soft ring around its whole row, drawn
@@ -865,6 +950,18 @@ impl PlayerView {
                         .rounded(px(10.))
                         .border_2()
                         .border_color(rgba(0xffffff8c)),
+                )
+            })
+            // Where the arrow keys are, more faintly, when that's not the
+            // channel playing.
+            .when(cursor && !current, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset(px(1.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgba(0xffffff40)),
                 )
             })
             .into_any_element()

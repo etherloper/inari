@@ -33,7 +33,7 @@ mod layout;
 pub(super) use layout::Filter;
 
 pub(super) const CHANNELS_WIDTH: f32 = 380.0;
-const CHANNEL_ROW_HEIGHT: f32 = 64.0;
+const CHANNEL_ROW_HEIGHT: f32 = 80.0;
 /// Guides are fetched again once they're this old.
 const GUIDE_MAX_AGE: Duration = Duration::from_secs(12 * 3600);
 /// How often now-and-next moves on.
@@ -852,40 +852,40 @@ impl PlayerView {
             .and(next.as_ref())
             .map(|next| format!("Next {} {}", epg::clock(next.start), next.title));
 
-        div()
+        let row = div()
             .id(ElementId::named_usize("channel", index))
             .group("channel")
-            .w_full()
-            .h(px(CHANNEL_ROW_HEIGHT))
+            .relative()
+            .size_full()
             .flex()
             .items_center()
             .gap_3()
             .px_2()
-            .rounded(px(8.))
+            .rounded(px(10.))
             .cursor_pointer()
             .hover(|s| s.bg(theme::hover()))
             .when(current, |el| el.bg(theme::selected()))
-            .child(channel_logo(index, &channel.name, logo))
+            .child(div().size(px(52.)).flex_none().child(channel_logo(index, &channel.name, logo)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(1.))
+                    .gap(px(2.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .gap_1p5()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(div().truncate().child(channel.name.clone()))
-                            .when(current, |el| el.child(icon(Icon::Play, 10.))),
+                            .when(current, |el| el.child(icon(Icon::Play, 11.))),
                     )
                     .children(
                         detail.map(|d| {
-                            div().truncate().text_xs().text_color(rgba(0xffffffcc)).child(d)
+                            div().truncate().text_sm().text_color(rgba(0xffffffcc)).child(d)
                         }),
                     )
                     .children(next_line.map(|n| {
@@ -928,8 +928,20 @@ impl PlayerView {
                     ),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.play_channel(index, cx)))
-            .into_any_element()
+            // The channel playing: ringed, as in the guide.
+            .when(current, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(10.))
+                        .border_2()
+                        .border_color(rgba(0xffffff8c)),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.play_channel(index, cx)));
+        // Rows of a uniform list are all one height: the gap is inside it.
+        div().w_full().h(px(CHANNEL_ROW_HEIGHT)).pb(px(4.)).child(row).into_any_element()
     }
 
     fn group_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1140,8 +1152,7 @@ fn channel_logo(index: usize, name: &str, logo: Option<PathBuf>) -> AnyElement {
     };
     div()
         .id(ElementId::named_usize("logo", index))
-        .size(px(44.))
-        .flex_none()
+        .size_full()
         .p(px(4.))
         .rounded(px(8.))
         .bg(rgba(0xffffff14))

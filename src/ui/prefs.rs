@@ -428,6 +428,8 @@ fn keyboard() -> Vec<AnyElement> {
             "Live TV",
             vec![
                 shortcut_row("Programme guide", keys(&["Tab", "G"])),
+                shortcut_row("Guide: up or down a channel", keys(&["↑", "↓"])),
+                shortcut_row("Guide: details, then watch", keys(&["Enter"])),
                 shortcut_row("Channel list", keys(&["P"])),
                 shortcut_row("Previous / next channel", keys(&["PgUp", "PgDn"])),
                 shortcut_row("Last channel watched", keys(&["B"])),
