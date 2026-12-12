@@ -441,16 +441,17 @@ impl PlayerView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .px(px(6.))
-                .mr(px(-6.))
-                .rounded(px(6.))
-                .child(div().size(px(7.)).rounded_full().bg(if behind {
+                .gap(px(7.))
+                .px(px(7.))
+                .py(px(2.))
+                .mr(px(-7.))
+                .rounded(px(7.))
+                .child(div().size(px(10.)).rounded_full().bg(if behind {
                     rgba(0xffffff59)
                 } else {
                     theme::live()
                 }))
-                .child("Live")
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Live"))
                 .when(behind, |el| {
                     el.cursor_pointer().hover(|s| s.bg(rgba(0xffffff14))).on_click(cx.listener(
                         |this, _, _, cx| {
